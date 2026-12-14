@@ -39,7 +39,7 @@ class HistoryViewModelTest {
     fun `默认日历模式并保存近期模式和范围`() = runTest {
         val today = LocalDate.of(2026, 7, 25)
         val handle = SavedStateHandle()
-        val vm = HistoryViewModel(FakeRepository(), handle, zone, todayProvider = { today })
+        val vm = HistoryViewModel(FakeRepository(), handle, zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -69,7 +69,7 @@ class HistoryViewModelTest {
         val repo = FakeRepository().apply {
             summaries.value = listOf(CalendarSessionSummary(epoch(selected, 9), null, false))
         }
-        val vm = HistoryViewModel(repo, handle, zone, todayProvider = { today })
+        val vm = HistoryViewModel(repo, handle, zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -95,7 +95,7 @@ class HistoryViewModelTest {
                 highRiskCount = 1
             )
         }
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { today })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         vm.setViewMode(HistoryViewMode.RECENT)
         advanceUntilIdle()
@@ -115,7 +115,7 @@ class HistoryViewModelTest {
             repo,
             SavedStateHandle(mapOf("history.viewMode" to "RECENT")),
             zone,
-            todayProvider = { today }
+            computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today }
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
@@ -134,7 +134,7 @@ class HistoryViewModelTest {
             summaries.value = listOf(CalendarSessionSummary(epoch(date, 9), null, false))
             records.value = listOf(record("late", epoch(date, 20)), record("early", epoch(date, 7)))
         }
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { date })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { date })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
         vm.selectDate(date)
@@ -147,7 +147,7 @@ class HistoryViewModelTest {
     @Test
     fun `无记录日期可选择并显示空日`() = runTest {
         val date = LocalDate.of(2026, 7, 25)
-        val vm = HistoryViewModel(FakeRepository(), SavedStateHandle(), zone, todayProvider = { date })
+        val vm = HistoryViewModel(FakeRepository(), SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { date })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
         vm.selectDate(date)
@@ -161,13 +161,13 @@ class HistoryViewModelTest {
         val noted = LocalDate.of(2026, 7, 25)
         val plain = LocalDate.of(2026, 7, 26)
         val repo = FakeRepository().apply {
-            summaries.value = listOf(
-                CalendarSessionSummary(epoch(noted, 9), "加了一片阿尔马尔", false),
-                CalendarSessionSummary(epoch(noted, 20), null, false),
-                CalendarSessionSummary(epoch(plain, 9), null, false)
+            records.value = listOf(
+                record("noted", epoch(noted, 9)).copy(note = "示例备注"),
+                record("same-day", epoch(noted, 20)),
+                record("plain", epoch(plain, 9))
             )
         }
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { noted })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { noted })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -188,7 +188,7 @@ class HistoryViewModelTest {
                 record("evening", epoch(date, 20)).copy(avgSystolic = 150, avgDiastolic = 95)
             )
         }
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { date })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { date })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -205,7 +205,7 @@ class HistoryViewModelTest {
             summaries.value = listOf(CalendarSessionSummary(epoch(date, 9), null, false))
             records.value = listOf(record("one", epoch(date, 9)))
         }
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { date })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { date })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
         vm.selectDate(date)
@@ -230,7 +230,7 @@ class HistoryViewModelTest {
         val repo = FakeRepository().apply {
             summaries.value = listOf(CalendarSessionSummary(epoch(date, 12), null, false))
         }
-        val vm = HistoryViewModel(repo, handle, zone, todayProvider = { date })
+        val vm = HistoryViewModel(repo, handle, zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { date })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -249,7 +249,7 @@ class HistoryViewModelTest {
         val mayFlow = MutableStateFlow<List<CalendarSessionSummary>>(emptyList())
         repo.summariesByStart[june.toEpochMillisRange(zone).startInclusive] = juneFlow
         repo.summariesByStart[may.toEpochMillisRange(zone).startInclusive] = mayFlow
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { today })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -276,7 +276,7 @@ class HistoryViewModelTest {
         val secondFlow = MutableStateFlow<List<SessionSummary>>(emptyList())
         repo.summaryRecordsByStart[firstDate.toEpochMillisRange(zone).startInclusive] = firstFlow
         repo.summaryRecordsByStart[secondDate.toEpochMillisRange(zone).startInclusive] = secondFlow
-        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, todayProvider = { secondDate })
+        val vm = HistoryViewModel(repo, SavedStateHandle(), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { secondDate })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -299,7 +299,7 @@ class HistoryViewModelTest {
             FakeRepository(),
             SavedStateHandle(),
             zone,
-            todayProvider = { sunday },
+            computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { sunday },
             todayTicks = todayTicks
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
@@ -320,7 +320,7 @@ class HistoryViewModelTest {
             summaries.value = listOf(CalendarSessionSummary(epoch(date, 8), "备注", false))
         }
         val handle = SavedStateHandle(mapOf("sessionId" to "target", "history.viewMode" to "RECENT"))
-        val vm = HistoryViewModel(repo, handle, zone, todayProvider = { today })
+        val vm = HistoryViewModel(repo, handle, zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -334,7 +334,7 @@ class HistoryViewModelTest {
         assertTrue(vm.finishLocation(target, found = true))
         assertEquals(false, vm.finishLocation(target, found = true))
 
-        val restored = HistoryViewModel(repo, handle, zone, todayProvider = { today })
+        val restored = HistoryViewModel(repo, handle, zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { today })
         advanceUntilIdle()
         assertEquals(HistoryLocation.Idle, restored.location.value)
     }
@@ -347,7 +347,7 @@ class HistoryViewModelTest {
             records.value = listOf(record("target", epoch(first, 8)))
         }
         val vm = HistoryViewModel(
-            repo, SavedStateHandle(mapOf("sessionId" to "target")), zone, todayProvider = { moved }
+            repo, SavedStateHandle(mapOf("sessionId" to "target")), zone, computeContext = kotlinx.coroutines.Dispatchers.Main, todayProvider = { moved }
         )
         advanceUntilIdle()
         assertEquals(HistoryLocation.Pending("target", first), vm.location.value)

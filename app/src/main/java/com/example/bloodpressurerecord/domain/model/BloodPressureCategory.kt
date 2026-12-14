@@ -23,5 +23,14 @@ enum class BloodPressureCategory {
     STAGE2,
 
     /** 3级高血压：收缩压 ≥180 和/或舒张压 ≥110。 */
-    STAGE3
+    STAGE3;
+
+    companion object {
+        /** v5 之前的备份和已导入记录使用这两个旧名称。 */
+        fun canonicalName(category: String): String = when (category.uppercase()) {
+            "ELEVATED" -> HIGH_NORMAL.name
+            "SEVERE" -> STAGE3.name
+            else -> category
+        }
+    }
 }

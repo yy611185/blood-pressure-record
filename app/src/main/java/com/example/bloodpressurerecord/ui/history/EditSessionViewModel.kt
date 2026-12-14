@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.history
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class EditSessionUiState(
     val measuredAtText: String = DateTimeInputFormatter.nowText(),
     val scene: String = MeasurementPeriod.labelFor(System.currentTimeMillis()),
@@ -87,7 +89,11 @@ class EditSessionViewModel(
         savedStateHandle, "edit_session.$sessionId", draftRepository
     )
     private var nextEditorId = 1L
-    private val restoredDraft = draftStore.restore()
+    private var restoredDraft = (if (draftStore.hasDiskRepositoryRequiringIo) {
+        draftStore.restoreFromSavedStateOnly()
+    } else {
+        draftStore.restore()
+    })?.takeIf { it.sessionId == null || it.sessionId == sessionId }
     private var hasInitFromData = false
     private var persistedAverageStrategy: AverageStrategy? = null
     private var originalReadings: List<SessionReadingInputUi> = emptyList()
@@ -115,7 +121,12 @@ class EditSessionViewModel(
 
     fun closeSavedSession() {
         if (_uiState.value.isSaving) return
-        draftStore.clear()
+        if (draftStore.hasDiskRepositoryRequiringIo) {
+            draftStore.clearSavedStateOnly()
+            viewModelScope.launch { draftStore.clearDiskAsync(Dispatchers.IO) }
+        } else {
+            draftStore.clear()
+        }
         savedStateHandle.remove<Boolean>("edit_session.$sessionId.completed")
         savedStateHandle.remove<Long>("edit_session.$sessionId.deadline")
         _uiState.update { it.copy(saved = false, completionDeadlineMillis = null) }
@@ -123,6 +134,10 @@ class EditSessionViewModel(
 
     init {
         viewModelScope.launch {
+            if (restoredDraft == null && draftStore.hasDiskRepositoryRequiringIo) {
+                restoredDraft = draftStore.restoreFromDiskAsync(Dispatchers.IO)
+                    ?.takeIf { it.sessionId == null || it.sessionId == sessionId }
+            }
             repository.observeSession(sessionId).collectLatest { session ->
                 if (!hasInitFromData && session != null) {
                     hasInitFromData = true
@@ -140,12 +155,15 @@ class EditSessionViewModel(
                     originalDerived = SessionDerivedResult(
                         session.avgSystolic, session.avgDiastolic, session.avgPulse,
                         CategoryPresentation.label(session.category), session.containsHighRiskReading,
-                        sortedReadings.size
+                        if (session.averageStrategy == AverageStrategy.DISCARD_FIRST && sortedReadings.size >= 2) {
+                            sortedReadings.size - 1
+                        } else sortedReadings.size
                     )
                     val completed = savedStateHandle.get<Boolean>("edit_session.$sessionId.completed") == true
-                    if (!completed && restoredDraft != null) {
-                        _uiState.value = restoredDraft.toEditUiState(
-                            hasLegacyNote = !session.note.isNullOrBlank() || restoredDraft.note.isNotBlank()
+                    val draft = restoredDraft
+                    if (!completed && draft != null) {
+                        _uiState.value = draft.toEditUiState(
+                            hasLegacyNote = !session.note.isNullOrBlank() || draft.note.isNotBlank()
                         )
                         return@collectLatest
                     }

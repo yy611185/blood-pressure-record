@@ -86,6 +86,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.first
 
+private val DraftTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
 private val ReadingGroupEnter = fadeIn(AppMotion.floatNormal) + expandVertically(AppMotion.sizeNormal)
 private val ReadingGroupExit = fadeOut(AppMotion.floatNormal) + shrinkVertically(AppMotion.sizeNormal)
 private val AverageEnter = fadeIn(AppMotion.floatFast)
@@ -169,7 +170,10 @@ fun AddMeasurementScreen(
             else -> onBack()
         }
     }
-    BackHandler(onBack = requestBack)
+    BackHandler(
+        enabled = state.isDirty || state.isSaving || state.saved,
+        onBack = requestBack
+    )
 
     if (showExitDialog && !state.isSaving) {
         UnsavedChangesDialog(
@@ -269,7 +273,7 @@ fun AddMeasurementScreen(
                 val draftTimeLabel = remember(state.measuredAtText) {
                     DateTimeInputFormatter.parse(state.measuredAtText)
                         ?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()) }
-                        ?.format(DateTimeFormatter.ofPattern("M月d日 HH:mm"))
+                        ?.format(DraftTimeFormatter)
                         ?: state.measuredAtText
                 }
                 Surface(

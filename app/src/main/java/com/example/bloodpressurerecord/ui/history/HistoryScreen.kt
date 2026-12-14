@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.history
 
+import com.example.bloodpressurerecord.domain.calculator.BloodPressureRules
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -50,6 +51,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.FirstBaseline
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -119,6 +122,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val calendarSelectionHalf = tween<Float>(AppMotion.Fast / 2, easing = FastOutSlowInEasing)
+private val HistoryDateHeaderFormatter = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)
+private val HistorySummaryStartFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
+private val HistorySummaryEndFormatter = DateTimeFormatter.ofPattern("M月d日")
 
 private enum class CalendarHeader { MODE, MONTH, DAY }
 
@@ -182,6 +188,8 @@ fun HistoryScreen(
         }
     }
     val calendarRecords = if (showCalendarRecords) uiState.selectedDayRecords else emptyList()
+    val selectedSummary = uiState.daySummaries[uiState.selectedDate]
+    val moreDayRecords = calendarRecords.isNotEmpty() && calendarRecords.size < (selectedSummary?.recordCount ?: 0)
     val target = location as? HistoryLocation.Pending
     val targetIndex = target?.let { pending ->
         calendarRecords.indexOfFirst { it.id == pending.sessionId }
@@ -193,7 +201,11 @@ fun HistoryScreen(
     // Read the current layout and location again after scrolling. A Room update can move or remove a card.
     val currentTarget by rememberUpdatedState(target)
     val currentTargetIndex by rememberUpdatedState(targetIndex)
-    LaunchedEffect(lifecycle, target, targetIndex, locationReady) {
+    LaunchedEffect(lifecycle, target, targetIndex, locationReady, moreDayRecords, calendarRecords.size) {
+        if (locationReady && targetIndex < 0 && moreDayRecords) {
+            viewModel.loadMoreDay(calendarRecords.size)
+            return@LaunchedEffect
+        }
         if (target == null || !locationReady) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             // Let the independently observed day and record queries settle after an edit or deletion.
@@ -231,11 +243,13 @@ fun HistoryScreen(
     }
     // 日历卡较高，快速回滚到列表顶部时部分设备不会再派发足够的反向滚动量。
     // 以列表真实位置兜底复位，确保“历史记录”标题一定能重新显示。
-    LaunchedEffect(listState.canScrollBackward, onBack) {
-        if (!listState.canScrollBackward) topBarScroll.expand()
-        if (onBack == null) {
-            onScrollBackwardChanged(listState.canScrollBackward)
-        }
+    val canScrollBackward by remember(listState) {
+        derivedStateOf { listState.canScrollBackward }
+    }
+    val keepTopBarVisible = uiState.viewMode == HistoryViewMode.CALENDAR && !uiState.monthHasRecords
+    LaunchedEffect(canScrollBackward, keepTopBarVisible, onBack == null) {
+        if (!canScrollBackward || keepTopBarVisible) topBarScroll.expand()
+        if (onBack == null) onScrollBackwardChanged(canScrollBackward)
     }
     LaunchedEffect(uiState.viewMode, uiState.selectedDate, uiState.displayedMonth) {
         val targetDate = pendingNoteScrollDate ?: return@LaunchedEffect
@@ -265,6 +279,10 @@ fun HistoryScreen(
         val notedIndex = calendarRecords.indexOfFirst {
             it.noteSummary != HistoryViewModel.NO_NOTE_TEXT
         }
+        if (notedIndex < 0 && moreDayRecords) {
+            viewModel.loadMoreDay(calendarRecords.size)
+            return@LaunchedEffect
+        }
         if (notedIndex >= 0) {
             listState.animateScrollToItem(calendarHeaders.size + notedIndex)
         }
@@ -275,12 +293,16 @@ fun HistoryScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .padding(top = statusBarTopPadding())
-            .then(if (onBack == null) Modifier.nestedScroll(topBarScroll.nestedScrollConnection) else Modifier)
+            .then(
+                if (onBack == null && !keepTopBarVisible) {
+                    Modifier.nestedScroll(topBarScroll.nestedScrollConnection)
+                } else Modifier
+            )
     ) {
         AppTopBar(
             title = stringResource(R.string.history_title),
             onBack = onBack,
-            hideOnScroll = topBarScroll.takeIf { onBack == null },
+            hideOnScroll = topBarScroll.takeIf { onBack == null && !keepTopBarVisible },
             actions = {
                 if (onOpenSearch != null) {
                     AppTopBarIconButton(
@@ -318,7 +340,7 @@ fun HistoryScreen(
         ) {
             calendarHeaders.forEach { header ->
                 when (header) {
-                    CalendarHeader.MODE -> item(key = "history:mode") {
+                    CalendarHeader.MODE -> item(key = "history:mode", contentType = "mode") {
                         HistoryModeSelector(
                             selected = uiState.viewMode,
                             onSelected = {
@@ -328,7 +350,7 @@ fun HistoryScreen(
                             }
                         )
                     }
-                    CalendarHeader.MONTH -> item(key = "history:month") {
+                    CalendarHeader.MONTH -> item(key = "history:month", contentType = "month") {
                         DataCard {
                             CalendarMonth(
                                 month = uiState.displayedMonth,
@@ -361,24 +383,38 @@ fun HistoryScreen(
                             )
                         }
                     }
-                    CalendarHeader.DAY -> item(key = "history:day") {
+                    CalendarHeader.DAY -> item(key = "history:day", contentType = "day_summary") {
                         val notedKeys = remember(calendarRecords) {
                             calendarRecords
                                 .filter { it.noteSummary != HistoryViewModel.NO_NOTE_TEXT }
                                 .map { calendarSessionKey(it.id) }
                         }
-                        val allNotesFullyVisible = notedKeys.isNotEmpty() && run {
-                            val layout = listState.layoutInfo
-                            val visibleByKey = layout.visibleItemsInfo.associateBy { it.key }
-                            layout.viewportEndOffset > 0 && notedKeys.all { key ->
-                                val info = visibleByKey[key] ?: return@all false
-                                info.offset >= layout.viewportStartOffset &&
-                                    info.offset + info.size <= layout.viewportEndOffset
+                        val allNotesFullyVisible by remember(listState, notedKeys) {
+                            derivedStateOf {
+                                if (notedKeys.isEmpty()) return@derivedStateOf false
+                                val layout = listState.layoutInfo
+                                if (layout.viewportEndOffset <= 0) return@derivedStateOf false
+                                val visibleItems = layout.visibleItemsInfo
+                                for (k in notedKeys.indices) {
+                                    val targetKey = notedKeys[k]
+                                    var foundVisible = false
+                                    for (v in visibleItems.indices) {
+                                        val info = visibleItems[v]
+                                        if (info.key == targetKey) {
+                                            foundVisible = info.offset >= layout.viewportStartOffset &&
+                                                info.offset + info.size <= layout.viewportEndOffset
+                                            break
+                                        }
+                                    }
+                                    if (!foundVisible) return@derivedStateOf false
+                                }
+                                true
                             }
                         }
                         SelectedDaySummary(
                             state = uiState,
-                            showLocateNote = notedKeys.isNotEmpty() && !allNotesFullyVisible,
+                            showLocateNote = (notedKeys.isNotEmpty() && !allNotesFullyVisible) ||
+                                (moreDayRecords && selectedSummary?.hasNote == true),
                             onLocateNote = {
                                 uiState.selectedDate?.let { date ->
                                     viewModel.cancelLocation()
@@ -389,7 +425,14 @@ fun HistoryScreen(
                     }
                 }
             }
-            items(calendarRecords, key = { calendarSessionKey(it.id) }) { session ->
+            items(
+                items = calendarRecords,
+                key = { calendarSessionKey(it.id) },
+                contentType = { "session_card" }
+            ) { session ->
+                if (moreDayRecords && session.id == calendarRecords.last().id) {
+                    LaunchedEffect(calendarRecords.size) { viewModel.loadMoreDay(calendarRecords.size) }
+                }
                 HistorySessionCard(
                     session = session,
                     highlighted = highlight?.sessionId == session.id &&
@@ -399,10 +442,10 @@ fun HistoryScreen(
             }
             if (uiState.viewMode == HistoryViewMode.CALENDAR) {
                 when (uiState.monthState) {
-                    CalendarLoadingState.LOADING -> item {
+                    CalendarLoadingState.LOADING -> item(key = "history:month_loading", contentType = "message") {
                         CalendarMessage("正在加载本月记录…")
                     }
-                    CalendarLoadingState.ERROR -> item {
+                    CalendarLoadingState.ERROR -> item(key = "history:month_error", contentType = "error") {
                         ErrorState(
                             message = uiState.monthError ?: "无法加载本月记录。",
                             onRetry = viewModel::retryMonth
@@ -410,13 +453,13 @@ fun HistoryScreen(
                     }
                     CalendarLoadingState.CONTENT -> {
                         when {
-                            !uiState.monthHasRecords -> item {
+                            !uiState.monthHasRecords -> item(key = "history:month_empty", contentType = "empty") {
                                 EmptyMonthState(onAddMeasurement)
                             }
-                            uiState.selectedDate == null -> item {
+                            uiState.selectedDate == null -> item(key = "history:select_day", contentType = "message") {
                                 CalendarMessage(stringResource(R.string.calendar_select_recorded_day))
                             }
-                            uiState.dayState == CalendarLoadingState.ERROR -> item {
+                            uiState.dayState == CalendarLoadingState.ERROR -> item(key = "history:day_error", contentType = "error") {
                                 ErrorState(
                                     message = uiState.dayError ?: "无法加载当天记录。",
                                     onRetry = viewModel::retryDay
@@ -424,7 +467,7 @@ fun HistoryScreen(
                             }
                             else -> {
                                 if (uiState.selectedDayRecords.isEmpty()) {
-                                    item {
+                                    item(key = "history:day_empty", contentType = "empty_day") {
                                         DataCard {
                                             Text("这天没有测量记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
@@ -435,49 +478,65 @@ fun HistoryScreen(
                     }
                 }
             } else {
-                item {
+                item(key = "history:recent_period", contentType = "recent_period") {
                     RecentPeriodSelector(
                         selected = uiState.recentPeriod,
                         onSelected = viewModel::setRecentPeriod
                     )
                 }
                 when (uiState.recentState) {
-                    CalendarLoadingState.LOADING -> item {
+                    CalendarLoadingState.LOADING -> item(key = "history:recent_loading", contentType = "message") {
                         CalendarMessage("正在加载近期记录…")
                     }
-                    CalendarLoadingState.ERROR -> item {
+                    CalendarLoadingState.ERROR -> item(key = "history:recent_error", contentType = "error") {
                         ErrorState(
                             message = uiState.recentError ?: "无法加载近期记录。",
                             onRetry = viewModel::retryRecent
                         )
                     }
                     CalendarLoadingState.CONTENT -> {
-                        if (uiState.recentRecords.isEmpty()) {
-                            item { EmptyRecentState(onAddMeasurement) }
+                        if (uiState.recentGroupedItems.isEmpty()) {
+                            item(key = "history:recent_empty", contentType = "empty") { EmptyRecentState(onAddMeasurement) }
                         } else {
-                            item {
+                            item(key = "history:recent_summary", contentType = "recent_summary") {
                                 RecentSummaryCard(
                                     period = uiState.recentPeriod,
                                     summary = uiState.recentSummary
                                 )
                             }
-                            uiState.recentRecords
-                                .groupBy { it.measuredDate }
-                                .forEach { (date, records) ->
-                                    item(key = "date-$date") {
+                            items(
+                                items = uiState.recentGroupedItems,
+                                key = { it.itemKey },
+                                contentType = { item ->
+                                    when (item) {
+                                        is RecentHistoryListItem.DateHeader -> "date_header"
+                                        is RecentHistoryListItem.SessionRow -> "session_card"
+                                    }
+                                }
+                            ) { item ->
+                                when (item) {
+                                    is RecentHistoryListItem.DateHeader -> {
                                         Text(
-                                            date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)),
+                                            item.formattedTitle,
                                             style = MaterialTheme.typography.titleMedium,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                     }
-                                    items(records, key = { it.id }) { session ->
+                                    is RecentHistoryListItem.SessionRow -> {
+                                        if (item.session.id == uiState.recentRecords.lastOrNull()?.id &&
+                                            uiState.recentRecords.size < (uiState.recentSummary?.recordCount ?: 0)
+                                        ) {
+                                            LaunchedEffect(uiState.recentRecords.size) {
+                                                viewModel.loadMoreRecent(uiState.recentRecords.size)
+                                            }
+                                        }
                                         HistorySessionCard(
-                                            session = session,
-                                            onClick = { onOpenDetail(session.id) }
+                                            session = item.session,
+                                            onClick = { onOpenDetail(item.session.id) }
                                         )
                                     }
                                 }
+                            }
                         }
                     }
                 }
@@ -555,9 +614,12 @@ private fun RecentSummaryCard(
             ) {
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 if (summary != null) {
+                    val rangeText = remember(summary.startDate, summary.endDateInclusive) {
+                        "${summary.startDate.format(HistorySummaryStartFormatter)} 至 " +
+                            summary.endDateInclusive.format(HistorySummaryEndFormatter)
+                    }
                     Text(
-                        "${summary.startDate.format(DateTimeFormatter.ofPattern("yyyy年M月d日"))} 至 " +
-                            summary.endDateInclusive.format(DateTimeFormatter.ofPattern("M月d日")),
+                        rangeText,
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = TabularFeatureSettings),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.align(Alignment.CenterVertically)
@@ -658,15 +720,24 @@ private fun CalendarMonth(
         stringResource(R.string.weekday_sunday)
     )
     val currentOnDateSelected by rememberUpdatedState(onDateSelected)
-    val monthRecordCount = summaries.values.sumOf { it.recordCount }
-    val targetDays = if (targetSystolic != null && targetDiastolic != null) {
-        summaries.values.count {
-            val systolic = it.averageSystolic
-            val diastolic = it.averageDiastolic
-            systolic != null && diastolic != null && systolic < targetSystolic &&
-                diastolic < targetDiastolic && systolic >= 90 && diastolic >= 60
+    val (monthRecordCount, targetDays) = remember(summaries, targetSystolic, targetDiastolic) {
+        var total = 0
+        var met = 0
+        val hasTarget = targetSystolic != null && targetDiastolic != null
+        for (summary in summaries.values) {
+            total += summary.recordCount
+            if (hasTarget) {
+                val sys = summary.averageSystolic
+                val dia = summary.averageDiastolic
+                if (sys != null && dia != null &&
+                    BloodPressureRules.meetsPersonalTarget(sys, dia, targetSystolic!!, targetDiastolic!!)
+                ) {
+                    met++
+                }
+            }
         }
-    } else null
+        total to if (hasTarget) met else null
+    }
     val showBackToToday = month != YearMonth.from(today) || (selectedDate != null && selectedDate != today)
 
     Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
@@ -766,47 +837,35 @@ private fun CalendarMonth(
             }
         }
 
-        AnimatedContent(
-            targetState = month,
-            transitionSpec = {
-                AppMotion.directionalSlideFade(
-                    forward = targetState > initialState,
-                    distancePx = 56,
-                    reducedMotion = reducedMotion
-                )
-            },
-            label = "calendarMonthGrid"
-        ) { displayedMonth ->
-            val weeks = remember(displayedMonth) {
-                CalendarMonthLayout.cells(displayedMonth).chunked(CalendarMonthLayout.COLUMN_COUNT)
-            }
-            Column {
-                weeks.forEach { week ->
-                    Row(Modifier.fillMaxWidth()) {
-                        week.forEach { cell ->
-                            val date = cell.date
-                            if (date == null) {
-                                Spacer(
-                                    Modifier
-                                        .weight(1f)
-                                        .heightIn(min = AppDimensions.calendarDayMinHeight)
-                                )
-                            } else {
-                                val onCellClick = remember(date) {
-                                    { currentOnDateSelected(date) }
-                                }
-                                key(date) {
-                                    CalendarDay(
-                                        date = date,
-                                        summary = summaries[date],
-                                        selected = selectedDate == date,
-                                        today = today == date,
-                                        currentDate = today,
-                                        onClick = onCellClick,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
+        // Reuse the single month grid in place rather than doubling 62 CalendarDay subtrees
+        // (~310 coroutines/Animatables) via AnimatedContent on every rapid month flip.
+        val weeks = remember(month) {
+            CalendarMonthLayout.cells(month).chunked(CalendarMonthLayout.COLUMN_COUNT)
+        }
+        Column {
+            weeks.forEach { week ->
+                Row(Modifier.fillMaxWidth()) {
+                    week.forEach { cell ->
+                        val date = cell.date
+                        if (date == null) {
+                            Spacer(
+                                Modifier
+                                    .weight(1f)
+                                    .heightIn(min = AppDimensions.calendarDayMinHeight)
+                            )
+                        } else {
+                            val onCellClick = remember(date) {
+                                { currentOnDateSelected(date) }
                             }
+                            CalendarDay(
+                                date = date,
+                                summary = summaries[date],
+                                selected = selectedDate == date,
+                                today = today == date,
+                                currentDate = today,
+                                onClick = onCellClick,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }
@@ -870,12 +929,7 @@ internal fun CalendarDay(
         selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = .12f)
         else -> gradeBackground
     }
-    val background = appMotionColor(
-        targetValue = targetBackground,
-        reducedMotion = reducedMotion,
-        label = "calendarDayBackground"
-    )
-    val selectionScale = remember(date) { Animatable(1f) }
+    val selectionScale = remember { Animatable(1f) }
     val pulseTracker = remember(date) { SelectionPulseTracker(selected) }
     val triggerPulse = pulseTracker.onSelectionObserved(selected, reducedMotion)
     // Only a new selection in normal motion pulses; toggling to 0x mid-pulse resets immediately.
@@ -890,6 +944,7 @@ internal fun CalendarDay(
             selectionScale.animateTo(1f, calendarSelectionHalf)
         }
     }
+    val background = targetBackground
     val contentColor = when {
         summary != null -> grade.second
         today -> MaterialTheme.colorScheme.primary
@@ -1071,15 +1126,18 @@ internal fun SelectedDaySummary(
     onLocateNote: () -> Unit = {}
 ) {
     val date = state.selectedDate ?: return
+    val recordCount = state.daySummaries[date]?.recordCount ?: state.selectedDayRecords.size
     val isToday = date == state.today
     FlowRow(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        val dateTitle = remember(date, isToday) {
+            date.format(HistoryDateHeaderFormatter) + if (isToday) " · 今天" else ""
+        }
         Text(
-            date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)) +
-                if (isToday) " · 今天" else "",
+            dateTitle,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.ExtraBold,
             modifier = Modifier.align(Alignment.CenterVertically)
@@ -1091,7 +1149,7 @@ internal fun SelectedDaySummary(
         ) {
             if (state.selectedDayRecords.isNotEmpty()) {
                 Text(
-                    pluralStringResource(R.plurals.measurement_count, state.selectedDayRecords.size, state.selectedDayRecords.size),
+                    pluralStringResource(R.plurals.measurement_count, recordCount, recordCount),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1113,20 +1171,11 @@ fun HistorySessionCard(
     onClick: () -> Unit,
     highlighted: Boolean = false
 ) {
-    val reducedMotion = LocalReducedMotion.current
     val visualStatus = bloodPressureVisualStatus(category = session.category, containsHighRiskReading = false)
     val riskStatus = bloodPressureVisualStatus(category = session.category, containsHighRiskReading = true)
     val colors = MaterialTheme.colorScheme
-    val background = appMotionColor(
-        targetValue = if (highlighted) lerp(colors.surface, colors.primaryContainer, 0.65f) else colors.surface,
-        reducedMotion = reducedMotion,
-        label = "historySessionHighlight"
-    )
-    val borderColor = appMotionColor(
-        targetValue = if (highlighted) colors.primary else Color.Transparent,
-        reducedMotion = reducedMotion,
-        label = "historySessionBorder"
-    )
+    val background = if (highlighted) lerp(colors.surface, colors.primaryContainer, 0.65f) else colors.surface
+    val borderColor = if (highlighted) colors.primary else Color.Transparent
     val pulseDisplayText = remember(session.avgPulseText) {
         when {
             session.avgPulseText == "--" || session.avgPulseText == "—" -> "脉搏 —"
@@ -1134,6 +1183,10 @@ fun HistorySessionCard(
             else -> "脉搏 ${session.avgPulseText} 次/分"
         }
     }
+    val fontScale = LocalDensity.current.fontScale
+    val availableCardContentWidth = (LocalConfiguration.current.screenWidthDp.dp -
+        AppDimensions.pageHorizontalPadding * 2 - AppDimensions.cardPadding * 2).coerceAtLeast(160.dp)
+    val compactStack = availableCardContentWidth < 250.dp * fontScale
     DataCard(
         onClick = onClick,
         containerColor = background,
@@ -1143,10 +1196,7 @@ fun HistorySessionCard(
             Modifier
         }
     ) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val fontScale = LocalDensity.current.fontScale
-            val compactStack = maxWidth < 250.dp * fontScale
-            Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1235,7 +1285,6 @@ fun HistorySessionCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
         }
     }
 }

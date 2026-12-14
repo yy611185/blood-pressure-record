@@ -6,8 +6,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,6 +52,8 @@ import com.example.bloodpressurerecord.domain.time.dayTicks
 import com.example.bloodpressurerecord.domain.time.toEpochMillisRange
 import com.example.bloodpressurerecord.navigation.AppDestination
 import com.example.bloodpressurerecord.ui.common.CategoryPresentation
+import com.example.bloodpressurerecord.ui.theme.LightColors
+import com.example.bloodpressurerecord.ui.theme.DarkColors
 import com.example.bloodpressurerecord.ui.theme.Sage400
 import com.example.bloodpressurerecord.ui.theme.Sage600
 import com.example.bloodpressurerecord.ui.theme.Terracotta400
@@ -65,6 +65,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -74,9 +75,29 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 
 class BloodPressureWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = BloodPressureWidget()
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        AppWidgetUpdater.setHasActiveWidgets(true)
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        AppWidgetUpdater.setHasActiveWidgets(false)
+    }
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: android.appwidget.AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        AppWidgetUpdater.setHasActiveWidgets(appWidgetIds.isNotEmpty())
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+    }
 }
 
 internal data class WidgetData(
@@ -121,7 +142,9 @@ class BloodPressureWidget : GlanceAppWidget() {
             zoneProvider = ZoneId::systemDefault,
             externalTrigger = container.systemTimeChangeSignal
         )
-        return combine(AppWidgetUpdater.refreshSignal, dateTicks) { _, _ -> Unit }
+        // Room Flow 本身响应数据库变更；仅在跨自然日或系统时间/时区变更时重建订阅窗口，
+        // 避免每次写入通过 refreshSignal 反复拆建 4 条 Room 查询流。
+        return dateTicks
             .flatMapLatest {
                 flow {
                     val zone = ZoneId.systemDefault()
@@ -148,7 +171,14 @@ class BloodPressureWidget : GlanceAppWidget() {
                             )
                         }
                     )
-                }.catch {
+                }.retryWhen { cause, attempt ->
+                    if (cause !is Exception || attempt >= 2) false
+                    else {
+                        delay(1_000L * (attempt + 1))
+                        true
+                    }
+                }.catch { cause ->
+                    if (cause !is Exception) throw cause
                     // 保留上次成功结果，下次刷新或跨日时重新订阅。
                 }
             }
@@ -163,6 +193,7 @@ class BloodPressureWidget : GlanceAppWidget() {
 }
 
 private val WidgetBackground = ColorProvider(day = Color(0xFFFFFDF9), night = Color(0xFF241E1B))
+private val WIDGET_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
 private val WidgetChipBackground = ColorProvider(day = Color(0xFFF3E2D8), night = Color(0xFF3E2D26))
 private val WidgetChipContent = ColorProvider(day = Terracotta700, night = Color(0xFFFFB59E))
 private val TextPrimary = ColorProvider(day = Color(0xFF3B322C), night = Color(0xFFF3ECE6))
@@ -258,7 +289,7 @@ private fun LatestBlock(
                     Text(
                         Instant.ofEpochMilli(it.measuredAt)
                             .atZone(displayZone)
-                            .format(DateTimeFormatter.ofPattern("M月d日 HH:mm")),
+                            .format(WIDGET_TIME_FORMATTER),
                         style = TextStyle(color = TextMuted, fontSize = 11.sp),
                         maxLines = 1
                     )
@@ -319,8 +350,8 @@ private fun LatestBlock(
                 latest.containsHighRiskReading
             )
             val statusColor = ColorProvider(
-                day = visualStatus.style(lightColorScheme()).contentColor,
-                night = visualStatus.style(darkColorScheme()).contentColor
+                day = visualStatus.style(LightColors).contentColor,
+                night = visualStatus.style(DarkColors).contentColor
             )
             val categoryText = buildString {
                 append(CategoryPresentation.label(latest.category))
@@ -416,17 +447,36 @@ internal fun renderTrendBitmap(
 ): Bitmap {
     val width = 640
     val height = 300
-    val bitmap = createBitmap(width, height)
-    val canvas = Canvas(bitmap)
+    val bitmap = createBitmap(width / 2, height / 2)
+    val canvas = Canvas(bitmap).apply { scale(0.5f, 0.5f) }
     val padding = 16f
 
-    val sorted = trend.sortedBy { it.measuredAt }
-    val values = sorted.flatMap { listOf(it.systolic, it.diastolic) }
-    val minValue = (values.min() - 10).coerceAtLeast(0)
-    val maxValue = values.max() + 10
+    var alreadySorted = true
+    for (i in 1 until trend.size) {
+        if (trend[i].measuredAt < trend[i - 1].measuredAt) {
+            alreadySorted = false
+            break
+        }
+    }
+    val sorted = if (alreadySorted) trend else trend.sortedBy { it.measuredAt }
+
+    var minRaw = Int.MAX_VALUE
+    var maxRaw = Int.MIN_VALUE
+    for (i in sorted.indices) {
+        val r = sorted[i]
+        if (r.systolic < minRaw) minRaw = r.systolic
+        if (r.systolic > maxRaw) maxRaw = r.systolic
+        if (r.diastolic < minRaw) minRaw = r.diastolic
+        if (r.diastolic > maxRaw) maxRaw = r.diastolic
+    }
+    val minValue = (minRaw - 10).coerceAtLeast(0)
+    val maxValue = maxRaw + 10
     val valueSpan = (maxValue - minValue).coerceAtLeast(1)
     val minTime = sorted.first().measuredAt
     val timeSpan = (sorted.last().measuredAt - minTime).coerceAtLeast(1)
+
+    // 320px 宽的迷你图最多渲染约 80 个时间桶的极值代表点，防止高密度记录重复绘制上千次。
+    val displayPoints = if (sorted.size <= 160) sorted else decimateForMiniChart(sorted, 80)
 
     fun x(measuredAt: Long): Float =
         padding + (measuredAt - minTime).toFloat() / timeSpan * (width - 2 * padding)
@@ -443,10 +493,13 @@ internal fun renderTrendBitmap(
         strokeWidth = 2f
     }
     // 140/90 参考线（在范围内时）
-    listOf(140, 90).forEach { ref ->
-        if (ref in minValue..maxValue) {
-            canvas.drawLine(padding, y(ref), width - padding, y(ref), gridPaint)
-        }
+    if (140 in minValue..maxValue) {
+        val refY = y(140)
+        canvas.drawLine(padding, refY, width - padding, refY, gridPaint)
+    }
+    if (90 in minValue..maxValue) {
+        val refY = y(90)
+        canvas.drawLine(padding, refY, width - padding, refY, gridPaint)
     }
 
     fun drawSeries(color: Int, valueOf: (TrendRecord) -> Int) {
@@ -461,7 +514,8 @@ internal fun renderTrendBitmap(
         }
         var prevX = 0f
         var prevY = 0f
-        sorted.forEachIndexed { index, record ->
+        for (index in displayPoints.indices) {
+            val record = displayPoints[index]
             val cx = x(record.measuredAt)
             val cy = y(valueOf(record))
             if (index > 0) canvas.drawLine(prevX, prevY, cx, cy, linePaint)
@@ -474,4 +528,34 @@ internal fun renderTrendBitmap(
     drawSeries(systolicColor.toArgb()) { it.systolic }
     drawSeries(diastolicColor.toArgb()) { it.diastolic }
     return bitmap
+}
+
+private fun decimateForMiniChart(sorted: List<TrendRecord>, buckets: Int): List<TrendRecord> {
+    val n = sorted.size
+    val result = ArrayList<TrendRecord>(buckets * 2 + 2)
+    result += sorted[0]
+    val innerCount = n - 2
+    val bucketSize = innerCount.toDouble() / buckets
+    for (b in 0 until buckets) {
+        val start = 1 + (b * bucketSize).toInt()
+        val end = minOf(n - 1, 1 + ((b + 1) * bucketSize).toInt())
+        if (start >= end) continue
+        var minIdx = start
+        var maxIdx = start
+        for (i in start + 1 until end) {
+            if (sorted[i].diastolic < sorted[minIdx].diastolic) minIdx = i
+            if (sorted[i].systolic > sorted[maxIdx].systolic) maxIdx = i
+        }
+        if (minIdx == maxIdx) {
+            result += sorted[minIdx]
+        } else if (minIdx < maxIdx) {
+            result += sorted[minIdx]
+            result += sorted[maxIdx]
+        } else {
+            result += sorted[maxIdx]
+            result += sorted[minIdx]
+        }
+    }
+    result += sorted[n - 1]
+    return result
 }

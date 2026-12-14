@@ -13,9 +13,9 @@ data class ReportPeriod(val startDate: LocalDate, val endDate: LocalDate, val zo
             "统计周期最多为 ${ReportPolicy.MAX_PERIOD_DAYS} 天"
         }
     }
-    val dayCount: Int get() = ChronoUnit.DAYS.between(startDate, endDate).toInt() + 1
-    val startInclusive: Long get() = startDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
-    val endExclusive: Long get() = endDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+    val dayCount: Int = ChronoUnit.DAYS.between(startDate, endDate).toInt() + 1
+    val startInclusive: Long = startDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
+    val endExclusive: Long = endDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
 
     companion object {
         fun recent(days: Int, nowMillis: Long, zoneId: ZoneId): ReportPeriod {

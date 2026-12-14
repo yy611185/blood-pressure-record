@@ -33,13 +33,15 @@ class SevenDayReportTest {
 
         val noonOnly = build(listOf(measurement("noon", 3, 12, 140, 90)))
         assertEquals(1, noonOnly.validDays)
+        assertNull(noonOnly.days[3].systolicMin)
+        assertNull(noonOnly.days[3].systolicMax)
         assertEquals(ReportAverage(140, 90, 70), noonOnly.average)
     }
 
     @Test fun `七行明细合并时段多次代表值而原始读数与所有备注保留补充`() {
         val records = listOf(
             measurement("am1", 0, 6, 100, 60).copy(pulse = null, note = "早一"),
-            measurement("am2", 0, 8, 160, 100).copy(pulse = 80, note = "早二"),
+            measurement("am2", 0, 8, 160, 100).copy(pulse = 80, note = "早二", containsHighRiskReading = true),
             measurement("pm", 0, 18, 180, 110).copy(note = "晚间"),
             measurement("noon", 0, 12, 140, 90).copy(note = "午间")
         )
@@ -53,6 +55,7 @@ class SevenDayReportTest {
         assertEquals(80, rows.first().morning?.diastolic)
         assertEquals(80, rows.first().morning?.pulse)
         assertEquals(2, rows.first().morningCount)
+        assertTrue(rows.first().morning?.containsHighRiskReading == true)
         assertEquals(ReportPolicy.MULTIPLE_MEASUREMENTS, rows.first().morningTimeLabel)
         assertEquals(1, rows.first().eveningCount)
         assertNull(rows.first().eveningTimeLabel)

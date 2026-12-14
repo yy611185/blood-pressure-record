@@ -1,6 +1,7 @@
 package com.example.bloodpressurerecord.ui.history
 
 import androidx.compose.animation.core.animate
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -29,6 +30,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToLong
 
+@Immutable
 data class TrendTimeTick(
     val timestamp: Long,
     val primary: String,
@@ -289,7 +291,7 @@ class TrendTimeViewportState(
      *
      * 该点对应的时间在缩放前后保持在同一像素位置，即「以手势中心缩放」。
      */
-    fun zoomBy(zoomChange: Float, focusRatio: Double, minSpanRatio: Double) {
+    fun zoomBy(zoomChange: Float, focusRatio: Double, minSpanRatio: Double, persist: Boolean = true) {
         cancelAnimation()
         val oldSpan = spanRatio
         // 域内不足 1ms 时无法再放大，直接跳过，避免出现零宽窗口。
@@ -306,16 +308,23 @@ class TrendTimeViewportState(
         val proposedStart = anchorTime - newSpan * focusInsideViewport
         val maxStart = (1.0 - newSpan).coerceAtLeast(0.0)
         val newStart = proposedStart.coerceIn(0.0, maxStart)
-        setWindow(newStart, newStart + newSpan)
+        setWindow(newStart, newStart + newSpan, persist = persist)
     }
 
     /** 按归一化比例平移，并夹取在数据域内。 */
-    fun panBy(deltaRatio: Double) {
+    fun panBy(deltaRatio: Double, persist: Boolean = true) {
         cancelAnimation()
         val span = spanRatio.coerceAtMost(1.0)
         val maxStart = (1.0 - span).coerceAtLeast(0.0)
         val newStart = (startRatio + deltaRatio).coerceIn(0.0, maxStart)
-        setWindow(newStart, newStart + span)
+        setWindow(newStart, newStart + span, persist = persist)
+    }
+
+    /** Flush deferred viewport persistence once a continuous pan/zoom gesture ends. */
+    fun commitWindowChange() {
+        if (animationTarget == null) {
+            onWindowChanged(startMillis(), endMillis())
+        }
     }
 
     fun millisAt(ratio: Double): Long {
@@ -326,7 +335,7 @@ class TrendTimeViewportState(
 
     private fun domainSpan(): Long = (domainEndMillis - domainStartMillis).coerceAtLeast(1L)
 
-    private fun setWindow(start: Double, end: Double, force: Boolean = false) {
+    private fun setWindow(start: Double, end: Double, force: Boolean = false, persist: Boolean = true) {
         val span = (end - start).coerceIn(1e-9, 1.0)
         val newStart = start.coerceIn(0.0, (1.0 - span).coerceAtLeast(0.0))
         val changed = newStart != startRatio || (newStart + span) != endRatio
@@ -335,12 +344,13 @@ class TrendTimeViewportState(
         zoom = (1.0 / span).toFloat()
         if (changed || force) {
             revision++
-            if (animationTarget == null) onWindowChanged(startMillis(), endMillis())
+            if (persist && animationTarget == null) onWindowChanged(startMillis(), endMillis())
         }
     }
 }
 
 /** 一帧内唯一的「像素 ↔ 时间 / 数值」换算器，绘制与命中测试共用同一实例。 */
+@Immutable
 data class ChartProjection(
     val geometry: ChartGeometry,
     val domainStart: Long,
@@ -349,28 +359,35 @@ data class ChartProjection(
     val endRatio: Double,
     val yAxis: TrendYAxis
 ) {
-    private val viewportStartMillis: Long
-        get() = domainStart + ((domainEnd - domainStart) * startRatio).roundToLong()
+    private val viewportStartMillis: Long =
+        domainStart + ((domainEnd - domainStart) * startRatio).roundToLong()
 
-    private val viewportSpanMillis: Long
-        get() = ((domainEnd - domainStart) * (endRatio - startRatio)).roundToLong().coerceAtLeast(1L)
+    private val viewportSpanMillis: Long =
+        ((domainEnd - domainStart) * (endRatio - startRatio)).roundToLong().coerceAtLeast(1L)
+
+    private val plotSpanX: Float = (geometry.right - geometry.left).coerceAtLeast(1f)
+    private val plotSpanY: Float = (geometry.bottom - geometry.top)
+    private val xScale: Double = plotSpanX.toDouble() / viewportSpanMillis.toDouble()
+    private val yRange: Float = (yAxis.max - yAxis.min).coerceAtLeast(1).toFloat()
 
     fun xOfTime(timestamp: Long): Float {
-        val ratio = (timestamp - viewportStartMillis).toDouble() / viewportSpanMillis.toDouble()
-        return geometry.left + (ratio * (geometry.right - geometry.left)).toFloat()
+        return geometry.left + ((timestamp - viewportStartMillis).toDouble() * xScale).toFloat()
     }
 
     fun timeAtX(x: Float): Long {
-        val ratio = ((x - geometry.left) / (geometry.right - geometry.left).coerceAtLeast(1f))
-            .coerceIn(0f, 1f)
+        val ratio = ((x - geometry.left) / plotSpanX).coerceIn(0f, 1f)
         return viewportStartMillis + (viewportSpanMillis * ratio).roundToLong()
     }
 
+    fun timeAtXUnclamped(x: Float): Long {
+        val ratio = ((x - geometry.left) / plotSpanX).toDouble()
+        return viewportStartMillis + (viewportSpanMillis.toDouble() * ratio).roundToLong()
+    }
+
     fun yOfValue(value: Int): Float {
-        val range = (yAxis.max - yAxis.min).coerceAtLeast(1)
         val safeValue = value.coerceIn(yAxis.min, yAxis.max)
-        val ratio = (safeValue - yAxis.min).toFloat() / range.toFloat()
-        return geometry.bottom - ratio * (geometry.bottom - geometry.top)
+        val ratio = (safeValue - yAxis.min).toFloat() / yRange
+        return geometry.bottom - ratio * plotSpanY
     }
 
     /** 触点是否落在节点附近的矩形热区内（不要求精确点中视觉圆点）。 */
@@ -413,6 +430,7 @@ data class ChartProjection(
 }
 
 /** 图表绘图区几何：与密度换算一次，绘制和手势都从这里取。 */
+@Immutable
 data class ChartGeometry(
     val width: Float,
     val height: Float,
@@ -766,10 +784,30 @@ object TrendChartMath {
     }
 
     fun stablePulseYAxis(previous: TrendYAxis?, visible: List<TrendPoint>): TrendYAxis? {
-        val values = visible.flatMap { point -> listOfNotNull(point.pulseMin, point.pulseMax) }
-        if (values.isEmpty()) return previous
-        val min = values.min()
-        val max = values.max()
+        var min = Int.MAX_VALUE
+        var max = Int.MIN_VALUE
+        for (i in visible.indices) {
+            val point = visible[i]
+            val pMin = point.pulseMin
+            if (pMin != null) {
+                if (pMin < min) min = pMin
+                if (pMin > max) max = pMin
+            }
+            val pMax = point.pulseMax
+            if (pMax != null) {
+                if (pMax < min) min = pMax
+                if (pMax > max) max = pMax
+            }
+        }
+        if (min == Int.MAX_VALUE) return previous
+        return stablePulseYAxisFromBounds(previous, min, max)
+    }
+
+    internal fun stablePulseYAxisFromBounds(
+        previous: TrendYAxis?,
+        min: Int,
+        max: Int
+    ): TrendYAxis {
         val target = pulseYAxis(min, max)
         if (previous == null || min < previous.min || max > previous.max) return target
         val slack = maxOf(20, previous.tickStep * 3)
@@ -930,26 +968,51 @@ object TrendChartMath {
         targetDiastolic: Int? = null
     ): TrendYAxis {
         if (visible.isEmpty()) return previous
-        val values = buildList {
-            visible.forEach { point ->
-                add(point.systolicMin.coerceIn(
-                    TrendSeriesCalculator.CHART_SAFE_MIN,
-                    TrendSeriesCalculator.CHART_SAFE_MAX
-                ))
-                add(point.systolicMax.coerceIn(TrendSeriesCalculator.CHART_SAFE_MIN, TrendSeriesCalculator.CHART_SAFE_MAX))
-                add(point.diastolicMin.coerceIn(20, 200))
-                add(point.diastolicMax.coerceIn(20, 200))
-            }
-            add(TrendSeriesCalculator.REFERENCE_DIASTOLIC)
-            add(TrendSeriesCalculator.REFERENCE_SYSTOLIC)
-            targetSystolic?.takeIf {
-                it in TrendSeriesCalculator.CHART_SAFE_MIN..TrendSeriesCalculator.CHART_SAFE_MAX
-            }?.let(::add)
-            targetDiastolic?.takeIf { it in 20..200 }?.let(::add)
+        var dataMin = minOf(
+            TrendSeriesCalculator.REFERENCE_DIASTOLIC,
+            TrendSeriesCalculator.REFERENCE_SYSTOLIC
+        )
+        var dataMax = maxOf(
+            TrendSeriesCalculator.REFERENCE_DIASTOLIC,
+            TrendSeriesCalculator.REFERENCE_SYSTOLIC
+        )
+        for (i in visible.indices) {
+            val point = visible[i]
+            val sMin = point.systolicMin.coerceIn(
+                TrendSeriesCalculator.CHART_SAFE_MIN,
+                TrendSeriesCalculator.CHART_SAFE_MAX
+            )
+            val sMax = point.systolicMax.coerceIn(
+                TrendSeriesCalculator.CHART_SAFE_MIN,
+                TrendSeriesCalculator.CHART_SAFE_MAX
+            )
+            val dMin = point.diastolicMin.coerceIn(20, 200)
+            val dMax = point.diastolicMax.coerceIn(20, 200)
+            if (sMin < dataMin) dataMin = sMin
+            if (dMin < dataMin) dataMin = dMin
+            if (sMax > dataMax) dataMax = sMax
+            if (dMax > dataMax) dataMax = dMax
         }
-        val dataMin = values.min()
-        val dataMax = values.max()
+        return stableYAxisFromBounds(previous, dataMin, dataMax, targetSystolic, targetDiastolic)
+    }
 
+    internal fun stableYAxisFromBounds(
+        previous: TrendYAxis,
+        pointsMin: Int,
+        pointsMax: Int,
+        targetSystolic: Int? = null,
+        targetDiastolic: Int? = null
+    ): TrendYAxis {
+        var dataMin = minOf(pointsMin, TrendSeriesCalculator.REFERENCE_DIASTOLIC, TrendSeriesCalculator.REFERENCE_SYSTOLIC)
+        var dataMax = maxOf(pointsMax, TrendSeriesCalculator.REFERENCE_DIASTOLIC, TrendSeriesCalculator.REFERENCE_SYSTOLIC)
+        if (targetSystolic != null && targetSystolic in TrendSeriesCalculator.CHART_SAFE_MIN..TrendSeriesCalculator.CHART_SAFE_MAX) {
+            if (targetSystolic < dataMin) dataMin = targetSystolic
+            if (targetSystolic > dataMax) dataMax = targetSystolic
+        }
+        if (targetDiastolic != null && targetDiastolic in 20..200) {
+            if (targetDiastolic < dataMin) dataMin = targetDiastolic
+            if (targetDiastolic > dataMax) dataMax = targetDiastolic
+        }
         val target = buildYAxis(dataMin, dataMax)
         val mustExpand = dataMin < previous.min || dataMax > previous.max
         val shrunkEnough =
@@ -1041,8 +1104,8 @@ object TrendChartMath {
             else -> yearlyTicks(start, end, safeMaxTicks)
         }
         if (!showTimeLabels || spanDays <= 2.0) return ticks
-        val dateFormat = DateTimeFormatter.ofPattern(if (start.year == end.year) "MM-dd" else "yy-MM-dd")
-        val timeFormat = DateTimeFormatter.ofPattern("HH:mm")
+        val dateFormat = if (start.year == end.year) axisDateFormatter else axisYearDateFormatter
+        val timeFormat = axisHourFormatter
         return ticks.map { tick ->
             val time = Instant.ofEpochMilli(tick.timestamp).atZone(zoneId)
             tick.copy(primary = time.format(dateFormat), secondary = time.format(timeFormat))
@@ -1061,13 +1124,13 @@ object TrendChartMath {
         )
         val startTick = TrendTimeTick(
             timestamp = start.toInstant().toEpochMilli(),
-            primary = start.format(DateTimeFormatter.ofPattern("HH:mm")),
-            secondary = start.format(DateTimeFormatter.ofPattern("MM-dd"))
+            primary = start.format(axisHourFormatter),
+            secondary = start.format(axisDateFormatter)
         )
         val endTick = TrendTimeTick(
             timestamp = end.toInstant().toEpochMilli(),
-            primary = end.format(DateTimeFormatter.ofPattern("HH:mm")),
-            secondary = end.format(DateTimeFormatter.ofPattern("MM-dd"))
+            primary = end.format(axisHourFormatter),
+            secondary = end.format(axisDateFormatter)
         )
         var cursor = start.truncatedTo(ChronoUnit.HOURS).plusHours(step)
         val interior = buildList {
@@ -1075,8 +1138,8 @@ object TrendChartMath {
                 add(
                     TrendTimeTick(
                         timestamp = cursor.toInstant().toEpochMilli(),
-                        primary = cursor.format(DateTimeFormatter.ofPattern("HH:mm")),
-                        secondary = cursor.format(DateTimeFormatter.ofPattern("MM-dd"))
+                        primary = cursor.format(axisHourFormatter),
+                        secondary = cursor.format(axisDateFormatter)
                     )
                 )
                 cursor = cursor.plusHours(step)
@@ -1099,7 +1162,7 @@ object TrendChartMath {
                 candidates = longArrayOf(1, 2, 3, 7, 14, 30, 60, 90)
             )
         }
-        val formatter = DateTimeFormatter.ofPattern("MM-dd")
+        val formatter = axisDateFormatter
         val startTick = TrendTimeTick(
             timestamp = start.toInstant().toEpochMilli(),
             primary = start.format(formatter)
@@ -1140,9 +1203,9 @@ object TrendChartMath {
             )
         }
         val formatter = if (start.year == end.year) {
-            DateTimeFormatter.ofPattern("MM月")
+            axisMonthFormatter
         } else {
-            DateTimeFormatter.ofPattern("yy-MM")
+            axisYearMonthFormatter
         }
         val startTick = TrendTimeTick(
             timestamp = start.toInstant().toEpochMilli(),
@@ -1248,3 +1311,9 @@ object TrendChartMath {
         return low
     }
 }
+
+private val axisHourFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val axisDateFormatter = DateTimeFormatter.ofPattern("MM-dd")
+private val axisYearDateFormatter = DateTimeFormatter.ofPattern("yy-MM-dd")
+private val axisMonthFormatter = DateTimeFormatter.ofPattern("MM月")
+private val axisYearMonthFormatter = DateTimeFormatter.ofPattern("yy-MM")

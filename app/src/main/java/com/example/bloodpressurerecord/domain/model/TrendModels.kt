@@ -59,7 +59,9 @@ data class TrendPoint(
     /** 只统计实际保存了脉搏的 Session，缺测不参与平均。 */
     val pulseRecordCount: Int = if (pulse == null) 0 else recordCount,
     /** 按测量时间排序的来源 Session，用于打开对应记录明细。 */
-    val sourceRecordIds: List<String> = if (aggregation == TrendAggregation.RAW) listOf(id) else emptyList()
+    val sourceRecordIds: List<String> = if (aggregation == TrendAggregation.RAW) listOf(id) else emptyList(),
+    /** Daily projection points resolve their members by interval when opened. */
+    val sourceRevision: String? = null
 )
 
 data class TrendYAxis(

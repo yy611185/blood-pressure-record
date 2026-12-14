@@ -14,10 +14,29 @@ object SessionStatisticsCalculator {
 
     fun <T> pressureAverage(
         values: List<T>, systolic: (T) -> Int, diastolic: (T) -> Int
-    ): Pair<Int, Int>? = values.takeIf { it.isNotEmpty() }?.let {
-        it.map(systolic).average().roundToInt() to it.map(diastolic).average().roundToInt()
+    ): Pair<Int, Int>? {
+        val count = values.size
+        if (count == 0) return null
+        var sumSys = 0L
+        var sumDia = 0L
+        for (i in 0 until count) {
+            val item = values[i]
+            sumSys += systolic(item)
+            sumDia += diastolic(item)
+        }
+        return (sumSys.toDouble() / count).roundToInt() to (sumDia.toDouble() / count).roundToInt()
     }
 
-    fun <T> pulseAverage(values: List<T>, pulse: (T) -> Int?): Int? =
-        values.mapNotNull(pulse).takeIf { it.isNotEmpty() }?.average()?.roundToInt()
+    fun <T> pulseAverage(values: List<T>, pulse: (T) -> Int?): Int? {
+        var sum = 0L
+        var count = 0
+        for (i in values.indices) {
+            val p = pulse(values[i])
+            if (p != null) {
+                sum += p
+                count++
+            }
+        }
+        return if (count == 0) null else (sum.toDouble() / count).roundToInt()
+    }
 }

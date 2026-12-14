@@ -7,19 +7,16 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.example.bloodpressurerecord.domain.model.TrendPoint
 import com.example.bloodpressurerecord.domain.model.TrendRange
@@ -56,40 +53,14 @@ internal fun rememberChartGestureConfig(): ChartGestureConfig {
     }
 }
 
-@Composable
-internal fun rememberChartScrollClaim(claimed: () -> Boolean): NestedScrollConnection {
-    val currentClaimed by rememberUpdatedState(claimed)
-    return remember {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                return if (currentClaimed()) available else Offset.Zero
-            }
-
-            override fun onPostScroll(
-                consumed: Offset,
-                available: Offset,
-                source: NestedScrollSource
-            ): Offset {
-                return if (currentClaimed()) available else Offset.Zero
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                return if (currentClaimed()) available else Velocity.Zero
-            }
-        }
-    }
-}
-
 internal fun Modifier.trendChartPointerInput(
-    points: List<TrendPoint>,
+    chartIndex: TrendChartIndex,
     range: TrendRange,
     domainStart: Long,
     domainEnd: Long,
     viewport: TrendTimeViewportState,
     densityScale: Float,
-    axisBottomPadding: Float,
-    axisLeftPadding: Float = 38f * densityScale,
-    axisTopPadding: Float = 20f * densityScale,
+    chartGeometry: () -> ChartGeometry,
     yAxis: () -> TrendYAxis,
     selectedPoint: () -> TrendPoint?,
     onPointSelected: (TrendPoint?) -> Unit,
@@ -100,24 +71,17 @@ internal fun Modifier.trendChartPointerInput(
     showDiastolic: Boolean,
     pulseMode: Boolean,
     nodeTouchRadiusPx: Float,
-    minSpanRatio: Double,
-    setClaimScroll: (Boolean) -> Unit
+    minSpanRatio: () -> Double
 ): Modifier = this
     .pointerInput(
-        points, range, domainStart, domainEnd, showSystolic, showDiastolic, pulseMode,
-        densityScale, axisBottomPadding, axisLeftPadding, axisTopPadding, minSpanRatio
+        chartIndex, range, domainStart, domainEnd, showSystolic, showDiastolic, pulseMode,
+        densityScale, viewport, controller, gestureConfig, haptics
     ) {
         var lastTapAt = 0L
         var lastTapPosition = Offset(-10_000f, -10_000f)
 
         fun currentProjection(): ChartProjection = ChartProjection(
-            geometry = ChartGeometry.create(
-                size = size,
-                density = densityScale,
-                bottomPadding = axisBottomPadding,
-                leftPadding = axisLeftPadding,
-                topPadding = axisTopPadding
-            ),
+            geometry = chartGeometry(),
             domainStart = domainStart,
             domainEnd = domainEnd,
             startRatio = viewport.startRatio,
@@ -125,23 +89,13 @@ internal fun Modifier.trendChartPointerInput(
             yAxis = yAxis()
         )
 
-        fun visibleNow(): List<TrendPoint> {
-            val start = viewport.startMillis()
-            val end = viewport.endMillis()
-            return TrendChartMath.visiblePoints(
-                points = points,
-                startInclusive = start,
-                endInclusive = end,
-                alreadySorted = true
-            ).filter { it.timestamp in start..end }
-        }
-
         fun scrubTo(x: Float) {
             val current = currentProjection()
             val clampedX = x.coerceIn(current.geometry.left, current.geometry.right)
-            val nearest = TrendChartMath.nearestPoint(
-                visibleNow(),
-                current.timeAtX(clampedX)
+            val nearest = chartIndex.nearestPointInWindow(
+                windowStart = viewport.startMillis(),
+                windowEnd = viewport.endMillis(),
+                targetTimestamp = current.timeAtX(clampedX)
             ) ?: return
             if (nearest.id != selectedPoint()?.id) {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -151,15 +105,19 @@ internal fun Modifier.trendChartPointerInput(
 
         fun handleTap(position: Offset) {
             val current = currentProjection()
-            val tapped = if (pulseMode) TrendChartMath.hitTestPulse(
+            val start = viewport.startMillis()
+            val end = viewport.endMillis()
+            val tapped = if (pulseMode) chartIndex.hitTestPulse(
                 projection = current,
-                visible = visibleNow(),
+                windowStart = start,
+                windowEnd = end,
                 x = position.x,
                 y = position.y,
                 touchRadiusPx = nodeTouchRadiusPx
-            ) else TrendChartMath.hitTest(
+            ) else chartIndex.hitTestBp(
                 projection = current,
-                visible = visibleNow(),
+                windowStart = start,
+                windowEnd = end,
                 x = position.x,
                 y = position.y,
                 showSystolic = showSystolic,
@@ -210,27 +168,29 @@ internal fun Modifier.trendChartPointerInput(
                 viewport.zoomBy(
                     zoomChange = zoomChange,
                     focusRatio = focusRatio,
-                    minSpanRatio = minSpanRatio
+                    minSpanRatio = minSpanRatio(),
+                    persist = false
                 )
             }
             if (pan.x != 0f) {
                 val deltaRatio = -pan.x.toDouble() / current.geometry.plotWidth *
                     viewport.spanRatio
-                viewport.panBy(deltaRatio)
+                viewport.panBy(deltaRatio, persist = false)
             }
             event.changes.forEach { it.consume() }
         }
 
-        try {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                // 手指按下瞬间立即打断按钮触发的在途视窗过渡，确保手势 0ms 直接跟手
-                viewport.cancelAnimation()
-                var mode = ChartGestureMode.PENDING
-                var singlePointerMovement = 0f
-                var sawMultiplePointers = false
-                val downAt = SystemClock.uptimeMillis()
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            // 手指按下瞬间立即打断按钮触发的在途视窗过渡，确保手势 0ms 直接跟手
+            viewport.cancelAnimation()
+            var mode = ChartGestureMode.PENDING
+            var singlePointerMovement = 0f
+            var releasedNormally = false
+            var didTransform = false
+            val downAt = SystemClock.uptimeMillis()
 
+            try {
                 while (true) {
                     val event = if (mode == ChartGestureMode.PENDING) {
                         val remaining =
@@ -248,16 +208,17 @@ internal fun Modifier.trendChartPointerInput(
                     if (event == null) {
                         if (singlePointerMovement > gestureConfig.touchSlop) break
                         mode = ChartGestureMode.SCRUBBING
-                        setClaimScroll(true)
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         scrubTo(down.position.x)
                         continue
                     }
 
                     val pressed = event.changes.filter { it.pressed }
-                    if (pressed.isEmpty()) break
-                    val pointerCount = event.changes.count { it.pressed }
-                    if (pointerCount > 1) sawMultiplePointers = true
+                    if (pressed.isEmpty()) {
+                        releasedNormally = event.changes.any { it.id == down.id && it.changedToUp() }
+                        break
+                    }
+                    val pointerCount = pressed.size
                     if (pointerCount == 1 &&
                         (mode == ChartGestureMode.PENDING ||
                             mode == ChartGestureMode.SCRUBBING)
@@ -276,12 +237,12 @@ internal fun Modifier.trendChartPointerInput(
                             when {
                                 pointerCount > 1 || abs(zoomChange - 1f) > 0.005f -> {
                                     mode = ChartGestureMode.ZOOMING
-                                    setClaimScroll(true)
+                                    didTransform = true
                                     applyTransform(event, zoomChange, Offset.Zero)
                                 }
                                 dragIntent == ChartDragIntent.PAN -> {
                                     mode = ChartGestureMode.PANNING
-                                    setClaimScroll(true)
+                                    didTransform = true
                                     applyTransform(event, 1f, Offset(displacement.x, 0f))
                                 }
                                 dragIntent == ChartDragIntent.YIELD -> {
@@ -291,10 +252,12 @@ internal fun Modifier.trendChartPointerInput(
                         }
 
                         ChartGestureMode.PANNING -> {
+                            didTransform = true
                             applyTransform(event, 1f, event.calculatePan())
                         }
 
                         ChartGestureMode.ZOOMING -> {
+                            didTransform = true
                             applyTransform(
                                 event,
                                 event.calculateZoom(),
@@ -307,23 +270,20 @@ internal fun Modifier.trendChartPointerInput(
                             event.changes.forEach { it.consume() }
                         }
                     }
+                    // A parent may claim vertical movement later in the Main pass.
+                    if (mode == ChartGestureMode.PENDING &&
+                        awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }
+                    ) break
                 }
-
-                if (mode == ChartGestureMode.PENDING) {
-                    when {
-                        sawMultiplePointers &&
-                            singlePointerMovement <= gestureConfig.touchSlop ->
-                            scrubTo(down.position.x)
-
-                        !sawMultiplePointers &&
-                            singlePointerMovement <= gestureConfig.tapSlop ->
-                            resolveTap(down.position, down.uptimeMillis)
-                    }
-                }
-                setClaimScroll(false)
+            } finally {
+                if (didTransform) viewport.commitWindowChange()
             }
-        } finally {
-            setClaimScroll(false)
+
+            if (releasedNormally && mode == ChartGestureMode.PENDING &&
+                singlePointerMovement <= gestureConfig.tapSlop
+            ) {
+                resolveTap(down.position, down.uptimeMillis)
+            }
         }
     }
 

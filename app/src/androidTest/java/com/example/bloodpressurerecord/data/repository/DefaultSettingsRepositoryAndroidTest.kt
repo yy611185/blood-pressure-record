@@ -16,7 +16,11 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import androidx.room.Room
@@ -82,8 +86,14 @@ class DefaultSettingsRepositoryAndroidTest {
         )
     }
 
+    private val viewModels = mutableListOf<SettingsViewModel>()
+
     @After
     fun tearDown() {
+        // The picker tests construct their own VMs outside a ViewModelStore.
+        runBlocking {
+            viewModels.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() }
+        }
         storeScope.cancel()
         database.close()
     }
@@ -127,7 +137,13 @@ class DefaultSettingsRepositoryAndroidTest {
             )
         )
 
+        database.dailyBpSummaryMaintainer.ensureSynced(java.time.ZoneOffset.UTC)
+        val summaries = database.dailyBpSummaryDao()
+        assertEquals(1, summaries.observeAllSummaries().first().size)
+
         repository.clearAllData().getOrThrow()
+
+        assertEquals(0, summaries.observeAllSummaries().first().size)
 
         assertEquals(0, database.measurementSessionDao().countSessions())
         assertEquals(0, database.measurementDao().countAll())
@@ -254,7 +270,7 @@ class DefaultSettingsRepositoryAndroidTest {
             }
         }
         withContext(Dispatchers.Main) {
-            val vm = SettingsViewModel(source, savedStateHandle = saved)
+            val vm = SettingsViewModel(source, savedStateHandle = saved).also(viewModels::add)
             vm.prepareBackupExport("test", "safe-test-password".toCharArray())
             val first = requireNotNull(vm.uiState.value.exportVolumeRequestId)
             assertTrue(vm.beginBackupLocation(first))
@@ -268,7 +284,7 @@ class DefaultSettingsRepositoryAndroidTest {
             val second = requireNotNull(vm.uiState.value.exportVolumeRequestId)
             assertTrue(vm.beginBackupLocation(second))
 
-            val restored = SettingsViewModel(source, savedStateHandle = saved)
+            val restored = SettingsViewModel(source, savedStateHandle = saved).also(viewModels::add)
             assertEquals(second, restored.interruptedExportRequestId)
             assertTrue(restored.uiState.value.message.contains("重新导出全部卷"))
             restored.finishExportBackupLocation(second, Uri.parse("content://backup-test/stale"))
@@ -296,7 +312,7 @@ class DefaultSettingsRepositoryAndroidTest {
             }
         }
         withContext(Dispatchers.Main) {
-            val vm = SettingsViewModel(source, savedStateHandle = saved)
+            val vm = SettingsViewModel(source, savedStateHandle = saved).also(viewModels::add)
             vm.requestBackupExport()
             val request = requireNotNull(vm.uiState.value.autoLaunchExportRequestId)
             assertTrue(vm.consumeAutoLaunchExportRequest(request))
@@ -312,7 +328,7 @@ class DefaultSettingsRepositoryAndroidTest {
             val retry = requireNotNull(vm.uiState.value.autoLaunchExportRequestId)
             assertTrue(vm.consumeAutoLaunchExportRequest(retry))
             assertTrue(vm.beginBackupLocation(retry))
-            val restored = SettingsViewModel(source, savedStateHandle = saved)
+            val restored = SettingsViewModel(source, savedStateHandle = saved).also(viewModels::add)
             assertEquals(retry, restored.interruptedExportRequestId)
             restored.finishExportBackupLocation(retry, destination)
             assertEquals(1, writes)

@@ -31,8 +31,6 @@ class BackupExportService(
     private val medicationDao: MedicationDao? = null
 ) {
     private val dateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    private val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-    private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
     suspend fun buildPayload(appName: String, appVersion: String): BackupExportPayload {
         val payload = buildSnapshot(appName, appVersion)
@@ -46,17 +44,34 @@ class BackupExportService(
     }
 
     suspend fun buildExportPlan(appName: String, appVersion: String): BackupExportPlan =
-        BackupExportPlan.fromPayload(buildSnapshot(appName, appVersion))
+        BackupExportPlan.fromSortedSnapshot(buildSnapshot(appName, appVersion, forPlan = true))
 
-    private suspend fun buildSnapshot(appName: String, appVersion: String): BackupExportPayload = withContext(Dispatchers.IO) {
-        val sessions = sessionDao.getAllSessionsWithReadings().sortedBy { it.session.measuredAt }
-        val legacyMeasurements = measurementDao.getAll()
-        val legacyRecordRows = readLegacyRecordRows()
-        val measurementRows = buildMeasurementRows(
-            sessions = sessions,
-            legacyMeasurements = legacyMeasurements,
-            legacyRecordRows = legacyRecordRows
-        )
+    private suspend fun buildSnapshot(appName: String, appVersion: String, forPlan: Boolean = false): BackupExportPayload = withContext(Dispatchers.IO) {
+        // Only legacy entries need a lookup table. Sessions already have unique primary keys.
+        val legacyById = linkedMapOf<String, BackupMeasurementRow>()
+        val legacyCount = appendLegacyRows(legacyById, { first, limit ->
+            measurementDao.exportPage(first, limit)
+        }, { it.id }, { toMeasurementRow(it) })
+        val recordCount = if (measurementDao.tableExists("blood_pressure_records") > 0) {
+            appendLegacyRows(legacyById, { first, limit ->
+                measurementDao.getLegacyBloodPressureRecords(SimpleSQLiteQuery(
+                    """SELECT id, memberName, systolic, diastolic, pulse, measuredAtMillis, level, remark
+                       FROM blood_pressure_records WHERE id >= ? ORDER BY id LIMIT ?""",
+                    arrayOf(first, limit)
+                ))
+            }, { it.id }, { toMeasurementRow(it) })
+        } else 0
+        val measurementRows = ArrayList<BackupMeasurementRow>()
+        var readingCount = 0
+        sessionDao.forEachExportSession { session ->
+            legacyById.remove(session.session.id)
+            measurementRows.add(toMeasurementRow(session))
+            readingCount += session.readings.size
+        }
+        val sessionCount = measurementRows.size
+        measurementRows.addAll(legacyById.values)
+        legacyById.clear()
+        measurementRows.sortWith(if (forPlan) BackupExportPlan.rowOrder else compareBy { it.measuredAt })
         val medicationsWithTimes = medicationDao?.getMedicationsWithTimes().orEmpty()
         val medicationRows = medicationsWithTimes.map { item ->
             BackupMedicationRow(
@@ -78,36 +93,27 @@ class BackupExportService(
             }
         }
         val timeIds = medicationTimeRows.mapTo(hashSetOf()) { it.backupId }
-        val medicationLogRows = medicationDao?.getAllLogs().orEmpty().mapNotNull { log ->
+        val medicationLogRows = mutableListOf<BackupMedicationLogRow>()
+        medicationDao?.forEachExportLog { log ->
             val timeBackupId = "medication_time:${log.timeId}"
-            timeBackupId.takeIf(timeIds::contains)?.let {
-                BackupMedicationLogRow(it, log.epochDay, log.takenAt)
+            if (timeBackupId in timeIds) {
+                medicationLogRows += BackupMedicationLogRow(timeBackupId, log.epochDay, log.takenAt)
             }
         }
         val settings = appSettingsStore.settingsFlow.first()
         val profile = userProfileDao.getProfile()
         val exportedAt = formatDateTime(clockMillis())
         val diagnostics = BackupExportDiagnostics(
-            sessionCount = sessionDao.countSessions(),
-            readingCount = sessionDao.countReadings(),
-            legacyBpMeasurementCount = measurementDao.countAll(),
-            legacyBloodPressureRecordCount = legacyRecordRows.size
+            sessionCount = sessionCount,
+            readingCount = readingCount,
+            legacyBpMeasurementCount = legacyCount,
+            legacyBloodPressureRecordCount = recordCount
         )
 
         BackupExportPayload(
             instructions = buildInstructions(),
             measurements = measurementRows,
-            readings = measurementRows.flatMap { measurement ->
-                measurement.readings.mapIndexed { index, reading ->
-                    BackupReadingRow(
-                        recordId = measurement.recordId,
-                        orderIndex = index + 1,
-                        systolic = reading.systolic,
-                        diastolic = reading.diastolic,
-                        pulse = reading.pulse
-                    )
-                }
-            },
+            readings = ExportReadings(measurementRows),
             userProfile = buildUserProfileItems(profile, settings),
             meta = buildMetaItems(
                 appName = appName,
@@ -123,43 +129,49 @@ class BackupExportService(
         )
     }
 
-    private suspend fun readLegacyRecordRows(): List<LegacyBloodPressureRecordRow> {
-        if (measurementDao.tableExists("blood_pressure_records") <= 0) return emptyList()
-        return measurementDao.getLegacyBloodPressureRecords(
-            SimpleSQLiteQuery("SELECT id, memberName, systolic, diastolic, pulse, measuredAtMillis, level, remark FROM blood_pressure_records ORDER BY measuredAtMillis ASC")
-        )
-    }
-
-    private fun buildMeasurementRows(
-        sessions: List<MeasurementSessionWithReadings>,
-        legacyMeasurements: List<BloodPressureMeasurementEntity>,
-        legacyRecordRows: List<LegacyBloodPressureRecordRow>
-    ): List<BackupMeasurementRow> {
-        // 新表记录优先。旧版本导入后可能同时残留在 legacy 表中，按 record_id 去重，
-        // 防止同一条记录在同机反复导出/导入后倍增。
-        val rowsById = linkedMapOf<String, BackupMeasurementRow>()
-        sessions.map(::toMeasurementRow).forEach { rowsById.putIfAbsent(it.recordId, it) }
-        legacyMeasurements.map(::toMeasurementRow).forEach { rowsById.putIfAbsent(it.recordId, it) }
-        legacyRecordRows.map(::toMeasurementRow).forEach { rowsById.putIfAbsent(it.recordId, it) }
-        return rowsById.values.sortedBy { it.measuredAt }
+    private suspend fun <T> appendLegacyRows(
+        rows: MutableMap<String, BackupMeasurementRow>,
+        fetch: suspend (Long, Int) -> List<T>,
+        id: (T) -> Long,
+        convert: (T) -> BackupMeasurementRow
+    ): Int {
+        val pageSize = 256
+        var first = Long.MIN_VALUE
+        var count = 0
+        while (true) {
+            val page = fetch(first, pageSize)
+            for (item in page) {
+                val row = convert(item)
+                rows.putIfAbsent(row.recordId, row)
+            }
+            count += page.size
+            if (page.size < pageSize || id(page.last()) == Long.MAX_VALUE) return count
+            first = id(page.last()) + 1
+        }
     }
 
     private fun toMeasurementRow(item: MeasurementSessionWithReadings): BackupMeasurementRow {
         val session = item.session
-        val sortedReadings = item.readings
-            .sortedBy { it.orderIndex }
-            .map { reading ->
-                BackupReadingValue(
-                    systolic = reading.systolic,
-                    diastolic = reading.diastolic,
-                    pulse = reading.pulse
-                )
-            }
+        val rawReadings = item.readings
+        val sortedReadings = if (rawReadings.size <= 1) {
+            rawReadings.map { BackupReadingValue(it.systolic, it.diastolic, it.pulse) }
+        } else {
+            rawReadings
+                .sortedBy { it.orderIndex }
+                .map { reading ->
+                    BackupReadingValue(
+                        systolic = reading.systolic,
+                        diastolic = reading.diastolic,
+                        pulse = reading.pulse
+                    )
+                }
+        }
+        val measuredAtText = formatDateTime(session.measuredAt)
         return BackupMeasurementRow(
             recordId = session.id,
-            measuredAt = formatDateTime(session.measuredAt),
-            date = formatDate(session.measuredAt),
-            time = formatTime(session.measuredAt),
+            measuredAt = measuredAtText,
+            date = measuredAtText.substring(0, 10),
+            time = measuredAtText.substring(11, 16),
             groupCount = sortedReadings.size,
             readings = sortedReadings,
             // 这里必须导出保存时的派生值，不能按默认 ALL 策略重新计算。
@@ -181,11 +193,12 @@ class BackupExportService(
     }
 
     private fun toMeasurementRow(item: BloodPressureMeasurementEntity): BackupMeasurementRow {
+        val measuredAtText = formatDateTime(item.measuredAtMillis)
         return BackupMeasurementRow(
             recordId = "bp_measurements:${item.id}",
-            measuredAt = formatDateTime(item.measuredAtMillis),
-            date = formatDate(item.measuredAtMillis),
-            time = formatTime(item.measuredAtMillis),
+            measuredAt = measuredAtText,
+            date = measuredAtText.substring(0, 10),
+            time = measuredAtText.substring(11, 16),
             groupCount = 1,
             readings = listOf(BackupReadingValue(item.systolic, item.diastolic, item.pulse)),
             avgSystolic = item.systolic,
@@ -205,11 +218,12 @@ class BackupExportService(
     }
 
     private fun toMeasurementRow(item: LegacyBloodPressureRecordRow): BackupMeasurementRow {
+        val measuredAtText = formatDateTime(item.measuredAtMillis)
         return BackupMeasurementRow(
             recordId = "blood_pressure_records:${item.id}",
-            measuredAt = formatDateTime(item.measuredAtMillis),
-            date = formatDate(item.measuredAtMillis),
-            time = formatTime(item.measuredAtMillis),
+            measuredAt = measuredAtText,
+            date = measuredAtText.substring(0, 10),
+            time = measuredAtText.substring(11, 16),
             groupCount = 1,
             readings = listOf(BackupReadingValue(item.systolic, item.diastolic, item.pulse)),
             avgSystolic = item.systolic,
@@ -292,14 +306,6 @@ class BackupExportService(
 
     private fun formatDateTime(epochMillis: Long): String {
         return Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(dateTimeFormatter)
-    }
-
-    private fun formatDate(epochMillis: Long): String {
-        return Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(dateFormatter)
-    }
-
-    private fun formatTime(epochMillis: Long): String {
-        return Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(timeFormatter)
     }
 
     companion object {

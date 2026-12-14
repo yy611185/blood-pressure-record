@@ -1,5 +1,10 @@
 package com.example.bloodpressurerecord.ui.settings
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -68,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.bloodpressurerecord.BuildConfig
@@ -355,7 +361,17 @@ fun SettingsReminderScreen(
                 AppPrimaryButton(
                     text = "前往系统通知设置",
                     onClick = {
-                        context.startActivity(ReminderAuthorization.settingsIntent(context))
+                        try {
+                            context.startActivity(ReminderAuthorization.settingsIntent(context))
+                        } catch (_: ActivityNotFoundException) {
+                            try {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                                )
+                            } catch (_: ActivityNotFoundException) {
+                                viewModel.showReminderAuthorizationRequired("无法打开系统设置，请在手机设置中开启本应用的通知。")
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -546,7 +562,11 @@ private fun MedicationCalendarSettings(
     val reducedMotion = LocalReducedMotion.current
     val permissions = remember { arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR) }
     var editing by rememberSaveable { mutableStateOf(false) }
-    var calendars by remember(enabled, calendarId, editing) { mutableStateOf<List<MedicationCalendarTarget>?>(null) }
+    var resumeCount by remember { mutableStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeCount++ }
+    var calendars by remember(enabled, calendarId, editing, resumeCount) {
+        mutableStateOf<List<MedicationCalendarTarget>?>(null)
+    }
     fun hasPermissions() = permissions.all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
@@ -562,7 +582,7 @@ private fun MedicationCalendarSettings(
     fun configure() {
         if (hasPermissions()) editing = true else permissionLauncher.launch(permissions)
     }
-    LaunchedEffect(enabled, calendarId, editing) {
+    LaunchedEffect(enabled, calendarId, editing, resumeCount) {
         if (!editing && !enabled) return@LaunchedEffect
         if (!hasPermissions()) {
             if (editing) {
@@ -617,8 +637,13 @@ private fun MedicationCalendarSettings(
             val summary = target?.let {
                 listOf(it.displayName, it.accountName).filter(String::isNotBlank).distinct().joinToString(" · ")
             }
+            val calendarSummary = when {
+                summary != null -> "当前日历：$summary"
+                calendars != null -> "当前日历已删除或不可写，请重新选择。"
+                else -> "当前日历名称暂不可用"
+            }
             Text(
-                summary?.let { "当前日历：$it" } ?: "当前日历名称暂不可用",
+                calendarSummary,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1075,6 +1100,10 @@ private fun SettingsSubPageShell(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val topBarScroll = rememberHideOnScrollState()
+    val scrollState = rememberScrollState()
+    LaunchedEffect(scrollState.canScrollBackward) {
+        if (!scrollState.canScrollBackward) topBarScroll.expand()
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1087,7 +1116,7 @@ private fun SettingsSubPageShell(
             modifier = Modifier
                 .fillMaxSize()
                 .imePadding()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp)
                 .padding(top = 16.dp, bottom = pageContentBottomPadding()),
             verticalArrangement = Arrangement.spacedBy(16.dp),

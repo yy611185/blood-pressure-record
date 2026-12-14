@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -353,7 +354,11 @@ private fun SettingRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val rowShape = MaterialTheme.shapes.large
-    BoxWithConstraints(
+    val availableWidth = (LocalConfiguration.current.screenWidthDp.dp -
+        AppDimensions.pageHorizontalPadding * 2 - SettingRowHorizontalPadding * 2).coerceAtLeast(160.dp)
+    val stackTrailingBelow = trailingText != null &&
+        availableWidth < 290.dp * LocalDensity.current.fontScale
+    Row(
         Modifier
             .fillMaxWidth()
             .clickable(
@@ -366,53 +371,47 @@ private fun SettingRow(
             .indication(interactionSource, LocalIndication.current)
             .focusRing(interactionSource, rowShape)
             .heightIn(min = 64.dp)
-            .padding(horizontal = SettingRowHorizontalPadding, vertical = 12.dp)
+            .padding(horizontal = SettingRowHorizontalPadding, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        val stackTrailingBelow = trailingText != null &&
-            maxWidth < 290.dp * LocalDensity.current.fontScale
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RoundIconBadge(
-                icon,
-                MaterialTheme.colorScheme.primaryContainer,
-                MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            Spacer(Modifier.width(SettingIconSpacing))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (stackTrailingBelow && trailingText != null) {
-                    Text(
-                        trailingText,
-                        style = MaterialTheme.typography.labelMedium.tabularNums(),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        RoundIconBadge(
+            icon,
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer
+        )
+        Spacer(Modifier.width(SettingIconSpacing))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            if (!stackTrailingBelow && trailingText != null) {
-                Spacer(Modifier.width(8.dp))
+            if (stackTrailingBelow && trailingText != null) {
                 Text(
                     trailingText,
                     style = MaterialTheme.typography.labelMedium.tabularNums(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.width(4.dp))
             }
-            Icon(
-                Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
+        if (!stackTrailingBelow && trailingText != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                trailingText,
+                style = MaterialTheme.typography.labelMedium.tabularNums(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Icon(
+            Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

@@ -1,0 +1,168 @@
+{
+  "p3before": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5852,
+    "dex_bytes": 5120552,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1313,
+      1101,
+      1120,
+      1088,
+      1102,
+      1029,
+      995,
+      1045,
+      1056,
+      1035
+    ],
+    "median_ms": 1072.0,
+    "foreground_kib": 61320,
+    "background_kib": 60814
+  },
+  "p32": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5837,
+    "dex_bytes": 5122028,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1009,
+      1014,
+      1016,
+      997,
+      1014,
+      982,
+      1015,
+      979,
+      926,
+      926
+    ],
+    "median_ms": 1003.0,
+    "foreground_kib": 60863,
+    "background_kib": 60037,
+    "fully_drawn_ms": [
+      1281,
+      1331,
+      1307,
+      1268,
+      1343,
+      1262,
+      1293,
+      1244,
+      1178,
+      1183
+    ]
+  },
+  "p3beforerev": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5852,
+    "dex_bytes": 5120552,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      900,
+      949,
+      887,
+      909,
+      870,
+      863,
+      914,
+      918,
+      923,
+      891
+    ],
+    "median_ms": 904.5,
+    "foreground_kib": 59497,
+    "background_kib": 58988
+  },
+  "p32rev": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5837,
+    "dex_bytes": 5122028,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      947,
+      1085,
+      1024,
+      905,
+      954,
+      870,
+      898,
+      890,
+      878,
+      888
+    ],
+    "median_ms": 901.5,
+    "foreground_kib": 58064,
+    "background_kib": 56400,
+    "fully_drawn_ms": [
+      1217,
+      1399,
+      1288,
+      1167,
+      1207,
+      1129,
+      1211,
+      1144,
+      1136,
+      1142
+    ]
+  },
+  "100": {
+    "calendar_ns": [
+      5702300,
+      9381300,
+      8513200,
+      6084800,
+      5658300,
+      6004900
+    ],
+    "streak_ns": [
+      7217900,
+      6295100,
+      5190700,
+      5716300,
+      4788600,
+      5171700
+    ]
+  },
+  "5000": {
+    "calendar_ns": [
+      15441700,
+      13270000,
+      14670900,
+      13461000,
+      15062100,
+      15813100
+    ],
+    "streak_ns": [
+      10854700,
+      10107000,
+      14433000,
+      8122200,
+      10599100,
+      8080600
+    ]
+  },
+  "50000": {
+    "calendar_ns": [
+      416877900,
+      461107000,
+      411418900,
+      419052300,
+      405258900,
+      402961600
+    ],
+    "streak_ns": [
+      107852700,
+      145401000,
+      113824300,
+      105423000,
+      101710700,
+      107065200
+    ]
+  }
+}

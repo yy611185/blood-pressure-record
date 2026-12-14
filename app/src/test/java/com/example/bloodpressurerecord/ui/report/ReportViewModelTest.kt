@@ -556,7 +556,7 @@ class ReportViewModelTest {
         val discarded = mutableListOf<ReportArtifact>()
         var generateAction: suspend (BpReport) -> ReportArtifact = { artifact(it) }
 
-        override suspend fun generate(report: BpReport): ReportArtifact {
+        override suspend fun generate(report: BpReport, expectedGeneration: Long): ReportArtifact {
             reports += report
             return generateAction(report)
         }

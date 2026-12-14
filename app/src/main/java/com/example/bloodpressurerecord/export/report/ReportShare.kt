@@ -31,8 +31,7 @@ class ReportShare(private val context: Context, private val cache: ReportCache) 
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(chooser)
-        cache.markShared(file)
+        cache.markShared(file) { context.startActivity(chooser) }
     }
 
     /** Called on the background dispatcher by the export flow. */
@@ -43,19 +42,28 @@ class ReportShare(private val context: Context, private val cache: ReportCache) 
     }
 
     /** Invoke from an Activity on the main thread after the user has reviewed this plan. */
-    fun print(activity: Activity, plan: ReportLayoutPlan, renderer: PdfReportRenderer): PrintJob {
+    fun print(
+        activity: Activity, plan: ReportLayoutPlan, renderer: PdfReportRenderer,
+        expectedGeneration: Long = cache.generation
+    ): PrintJob {
+        check(expectedGeneration == cache.generation) { "Report cache was cleared" }
         val manager = activity.getSystemService(Context.PRINT_SERVICE) as PrintManager
         val attributes = PrintAttributes.Builder()
             .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
             .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
             .build()
-        return manager.print(plan.report.template.title, ReportPrintAdapter(plan, renderer, cache), attributes)
+        return manager.print(plan.report.template.title, ReportPrintAdapter(plan, renderer, cache, expectedGeneration), attributes)
     }
 
-    suspend fun saveSummaryImage(plan: ReportLayoutPlan, renderer: PdfReportRenderer, uri: Uri) =
+    suspend fun saveSummaryImage(
+        plan: ReportLayoutPlan, renderer: PdfReportRenderer, uri: Uri,
+        expectedGeneration: Long = cache.generation
+    ) =
         runInterruptible(Dispatchers.IO) {
+            check(expectedGeneration == cache.generation) { "Report cache was cleared" }
             val bitmap = renderer.summaryBitmap(plan)
             try {
+                check(expectedGeneration == cache.generation) { "Report cache was cleared" }
                 val output = context.contentResolver.openOutputStream(uri, "wt")
                     ?: throw IOException("Unable to open image destination")
                 output.use {
@@ -77,6 +85,10 @@ class ReportShare(private val context: Context, private val cache: ReportCache) 
     companion object {
         internal fun reportUri(context: Context, file: File): Uri =
             FileProvider.getUriForFile(context, "${context.packageName}.reports.files", file)
+
+        internal fun revokeReadPermission(context: Context, file: File) {
+            context.revokeUriPermission(reportUri(context, file), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
 
         const val PDF_MIME_TYPE = "application/pdf"
         const val PNG_MIME_TYPE = "image/png"

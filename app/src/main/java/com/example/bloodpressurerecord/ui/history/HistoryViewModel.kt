@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.history
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,9 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +35,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
@@ -38,6 +43,27 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+@Immutable
+sealed interface RecentHistoryListItem {
+    val itemKey: String
+
+    @Immutable
+    data class DateHeader(
+        val date: LocalDate,
+        val formattedTitle: String
+    ) : RecentHistoryListItem {
+        override val itemKey: String get() = "date-$date"
+    }
+
+    @Immutable
+    data class SessionRow(
+        val session: HistorySessionItemUi
+    ) : RecentHistoryListItem {
+        override val itemKey: String get() = session.id
+    }
+}
+
+@Immutable
 data class HistoryUiState(
     val viewMode: HistoryViewMode = HistoryViewMode.CALENDAR,
     val recentPeriod: RecentPeriod = RecentPeriod.THIS_WEEK,
@@ -53,6 +79,7 @@ data class HistoryUiState(
     val selectedDayAverageDiastolic: Int? = null,
     val recentState: CalendarLoadingState = CalendarLoadingState.LOADING,
     val recentRecords: List<HistorySessionItemUi> = emptyList(),
+    val recentGroupedItems: List<RecentHistoryListItem> = emptyList(),
     val recentSummary: RecentSummary? = null,
     val recentError: String? = null,
     val monthError: String? = null,
@@ -62,6 +89,7 @@ data class HistoryUiState(
     val monthHasRecords: Boolean get() = daySummaries.isNotEmpty()
 }
 
+@Immutable
 data class HistorySessionItemUi(
     val id: String,
     val measuredAt: Long,
@@ -76,6 +104,7 @@ data class HistorySessionItemUi(
     val containsHighRiskReading: Boolean
 )
 
+@Immutable
 data class RecentSummary(
     val startDate: LocalDate,
     val endDateInclusive: LocalDate,
@@ -102,7 +131,8 @@ class HistoryViewModel(
     private val todayProvider: () -> LocalDate = { LocalDate.now(zoneProvider()) },
     todayTicks: Flow<LocalDate> = flow { emit(todayProvider()) },
     settingsRepository: SettingsRepository? = null,
-    timeChangeSignal: Flow<Unit> = emptyFlow()
+    timeChangeSignal: Flow<Unit> = emptyFlow(),
+    computeContext: CoroutineContext = Dispatchers.Default
 ) : ViewModel() {
     private val activeZoneFlow: Flow<ZoneId> = timeChangeSignal
         .onStart { emit(Unit) }
@@ -111,8 +141,10 @@ class HistoryViewModel(
     private val currentDate = todayTicks.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), todayProvider()
     )
-    private val userProfile = settingsRepository?.observeSettings()?.map { it.userProfile }
-        ?: flowOf(UserProfile())
+    private val targetPressure = settingsRepository?.observeSettings()
+        ?.map { it.userProfile.targetSystolic to it.userProfile.targetDiastolic }
+        ?.distinctUntilChanged()
+        ?: flowOf(null to null)
     private val viewMode = MutableStateFlow(
         savedStateHandle.get<String>(KEY_VIEW_MODE)
             ?.let { runCatching { HistoryViewMode.valueOf(it) }.getOrNull() }
@@ -135,7 +167,9 @@ class HistoryViewModel(
         }
     )
     private val monthRefresh = MutableStateFlow(0)
+    private val dayLimit = MutableStateFlow(50)
     private val dayRefresh = MutableStateFlow(0)
+    private val recentLimit = MutableStateFlow(50)
     private val recentRefresh = MutableStateFlow(0)
     private var pendingRequestedDate: LocalDate? = null
     private val locationSessionId = savedStateHandle.get<String>("sessionId")
@@ -151,32 +185,49 @@ class HistoryViewModel(
         activeZoneFlow
     ) { month, _, activeZone -> month to activeZone }.flatMapLatest { (month, activeZone) ->
         val range = month.toEpochMillisRange(activeZone)
-        combine(
-            repository.observeCalendarSessionSummaries(range.startInclusive, range.endExclusive),
-            repository.observeSessionSummariesInRange(range.startInclusive, range.endExclusive)
-        ) { rows, sessions ->
-                val sessionsByDay = sessions.groupBy { it.measuredAt.toLocalDate(activeZone) }
-                val summaries = rows.groupBy { it.measuredAt.toLocalDate(activeZone) }
+        val projected = repository.observeCalendarDays(
+            month.atDay(1).toEpochDay(), month.atEndOfMonth().toEpochDay(), activeZone
+        )?.map { days ->
+            MonthResult(month, days.associate { day ->
+                val date = LocalDate.ofEpochDay(day.epochDay)
+                date to CalendarDaySummary(
+                    date = date, recordCount = day.sessionCount,
+                    containsHighRisk = day.containsHighRiskReading, hasNote = day.hasNote,
+                    averageSystolic = day.averageSystolic, averageDiastolic = day.averageDiastolic,
+                    category = BloodPressureRules.category(day.averageSystolic, day.averageDiastolic)
+                )
+            })
+        }
+        (projected ?: repository.observeSessionSummariesInRange(range.startInclusive, range.endExclusive)
+            .map { sessions ->
+                val summaries = sessions.groupBy { it.measuredAt.toLocalDate(activeZone) }
                     .mapValues { (date, values) ->
-                        val daySessions = sessionsByDay[date].orEmpty()
-                        val avgSystolic = daySessions.takeIf { it.isNotEmpty() }
-                            ?.map { it.avgSystolic }?.average()?.roundToInt()
-                        val avgDiastolic = daySessions.takeIf { it.isNotEmpty() }
-                            ?.map { it.avgDiastolic }?.average()?.roundToInt()
+                        var sumSys = 0
+                        var sumDia = 0
+                        var highRisk = false
+                        var hasNote = false
+                        for (i in values.indices) {
+                            val v = values[i]
+                            sumSys += v.avgSystolic
+                            sumDia += v.avgDiastolic
+                            if (v.containsHighRiskReading) highRisk = true
+                            if (!v.noteSummary.isNullOrBlank()) hasNote = true
+                        }
+                        val avgSystolic = (sumSys.toDouble() / values.size).roundToInt()
+                        val avgDiastolic = (sumDia.toDouble() / values.size).roundToInt()
                         CalendarDaySummary(
                             date = date,
                             recordCount = values.size,
-                            containsHighRisk = values.any { it.containsHighRiskReading },
-                            hasNote = values.any { !it.noteSummary.isNullOrBlank() },
+                            containsHighRisk = highRisk,
+                            hasNote = hasNote,
                             averageSystolic = avgSystolic,
                             averageDiastolic = avgDiastolic,
-                            category = if (avgSystolic != null && avgDiastolic != null) {
-                                BloodPressureRules.category(avgSystolic, avgDiastolic)
-                            } else null
+                            category = BloodPressureRules.category(avgSystolic, avgDiastolic)
                         )
                     }
                 MonthResult(month = month, summaries = summaries)
-            }
+            })
+            .flowOn(computeContext)
             .catch {
                 emit(MonthResult(month = month, error = "无法加载本月记录，请重试。"))
             }
@@ -191,55 +242,92 @@ class HistoryViewModel(
             flowOf(DayResult(date = null))
         } else {
             val range = date.toEpochMillisRange(activeZone)
-            repository.observeSessionSummariesInRange(range.startInclusive, range.endExclusive)
+            dayLimit.flatMapLatest { limit ->
+                repository.observeRecentSessions(range.startInclusive, range.endExclusive, limit)
+            }
                 .map { records ->
+                    val sorted = records.sortedWith(
+                        compareByDescending<SessionSummary> { it.measuredAt }.thenBy { it.id }
+                    )
+                    var sumSys = 0
+                    var sumDia = 0
+                    val uiItems = ArrayList<HistorySessionItemUi>(sorted.size)
+                    for (i in sorted.indices) {
+                        val rec = sorted[i]
+                        sumSys += rec.avgSystolic
+                        sumDia += rec.avgDiastolic
+                        uiItems.add(toItem(rec, activeZone))
+                    }
                     DayResult(
                         date = date,
-                        records = records.sortedWith(
-                            compareByDescending<SessionSummary> { it.measuredAt }.thenBy { it.id }
-                        )
+                        items = uiItems,
+                        avgSystolic = if (sorted.isNotEmpty()) (sumSys.toDouble() / sorted.size).roundToInt() else null,
+                        avgDiastolic = if (sorted.isNotEmpty()) (sumDia.toDouble() / sorted.size).roundToInt() else null
                     )
                 }
+                .flowOn(computeContext)
                 .catch {
                     emit(DayResult(date = date, error = "无法加载当天记录，请重试。"))
                 }
         }
     }
 
-    // “本周 / 本月”的边界跟随日期流与系统时区重算，跨零点或切换时区后不再停留在旧范围。
+    // “本周 / 本月”的边界跟随日期流与系统时区重算；在日历模式下仅维持轻量统计，不加载或映射全量近期列表行。
     private val recentResult: Flow<RecentResult> = combine(
+        viewMode,
         recentPeriod,
         recentRefresh,
         currentDate,
         activeZoneFlow
-    ) { period, _, today, activeZone -> Triple(period, today, activeZone) }
-        .flatMapLatest { (period, today, activeZone) ->
-            val range = HistoryDateRanges.recent(period, today, activeZone)
+    ) { mode, period, refresh, today, activeZone -> RecentQuery(mode, period, today, activeZone, refresh) }
+        .distinctUntilChanged()
+        .flatMapLatest { query ->
+            val range = HistoryDateRanges.recent(query.period, query.today, query.zone)
+            val recordsFlow = if (query.mode == HistoryViewMode.RECENT) {
+                recentLimit.flatMapLatest { limit ->
+                    repository.observeRecentSessions(range.startInclusive, range.endExclusive, limit)
+                }
+            } else {
+                flowOf(emptyList())
+            }
             combine(
-                repository.observeSessionSummariesInRange(
-                    range.startInclusive,
-                    range.endExclusive
-                ),
-                repository.observePeriodStatistics(
-                    range.startInclusive,
-                    range.endExclusive
-                )
+                recordsFlow,
+                repository.observePeriodStatistics(range.startInclusive, range.endExclusive)
             ) { records, statistics ->
+                val sorted = if (records.size > 1) {
+                    records.sortedWith(compareByDescending<SessionSummary> { it.measuredAt }.thenBy { it.id })
+                } else records
+                val uiItems = ArrayList<HistorySessionItemUi>(sorted.size)
+                val grouped = ArrayList<RecentHistoryListItem>(sorted.size + 16)
+                var lastDate: LocalDate? = null
+                for (i in sorted.indices) {
+                    val ui = toItem(sorted[i], query.zone)
+                    uiItems.add(ui)
+                    if (ui.measuredDate != lastDate) {
+                        lastDate = ui.measuredDate
+                        grouped.add(
+                            RecentHistoryListItem.DateHeader(
+                                date = ui.measuredDate,
+                                formattedTitle = ui.measuredDate.format(DateHeaderFormatter)
+                            )
+                        )
+                    }
+                    grouped.add(RecentHistoryListItem.SessionRow(ui))
+                }
                 RecentResult(
-                    period = period,
+                    period = query.period,
                     range = range,
-                    zone = activeZone,
-                    records = records.sortedWith(
-                        compareByDescending<SessionSummary> { it.measuredAt }.thenBy { it.id }
-                    ),
+                    zone = query.zone,
+                    items = uiItems,
+                    groupedItems = grouped,
                     statistics = statistics
                 )
-            }.catch {
+            }.flowOn(computeContext).catch {
                 emit(
                     RecentResult(
-                        period = period,
+                        period = query.period,
                         range = range,
-                        zone = activeZone,
+                        zone = query.zone,
                         error = "无法加载近期记录，请重试。"
                     )
                 )
@@ -260,17 +348,17 @@ class HistoryViewModel(
         recentPeriod,
         calendarStateParts,
         recentResult,
-        combine(userProfile, currentDate, ::Pair)
-    ) { mode, period, calendar, recentData, (profile, today) ->
+        combine(targetPressure, currentDate, ::Pair)
+    ) { mode, period, calendar, recentData, (targets, today) ->
         val month = calendar.month
         val selected = calendar.selected
         val monthData = calendar.monthData
         val dayData = calendar.dayData
         val monthMatches = monthData.month == month
         val dayMatches = dayData.date == selected
+        val selectedSummary = if (monthMatches) monthData.summaries[selected] else null
         val recentMatches = recentData.period == period
         val activeZone = recentData.zone ?: zoneProvider()
-        val records = if (dayMatches) dayData.records.map { toItem(it, activeZone) } else emptyList()
         HistoryUiState(
             viewMode = mode,
             recentPeriod = period,
@@ -291,13 +379,11 @@ class HistoryViewModel(
                 CalendarLoadingState.ERROR
             },
             daySummaries = if (monthMatches) monthData.summaries else emptyMap(),
-            targetSystolic = profile.targetSystolic,
-            targetDiastolic = profile.targetDiastolic,
-            selectedDayRecords = records,
-            selectedDayAverageSystolic = dayData.records.takeIf { dayMatches && it.isNotEmpty() }
-                ?.map { it.avgSystolic }?.average()?.roundToInt(),
-            selectedDayAverageDiastolic = dayData.records.takeIf { dayMatches && it.isNotEmpty() }
-                ?.map { it.avgDiastolic }?.average()?.roundToInt(),
+            targetSystolic = targets.first,
+            targetDiastolic = targets.second,
+            selectedDayRecords = if (dayMatches) dayData.items else emptyList(),
+            selectedDayAverageSystolic = if (dayMatches) selectedSummary?.averageSystolic ?: dayData.avgSystolic else null,
+            selectedDayAverageDiastolic = if (dayMatches) selectedSummary?.averageDiastolic ?: dayData.avgDiastolic else null,
             recentState = if (!recentMatches) {
                 CalendarLoadingState.LOADING
             } else if (recentData.error == null) {
@@ -305,7 +391,8 @@ class HistoryViewModel(
             } else {
                 CalendarLoadingState.ERROR
             },
-            recentRecords = if (recentMatches) recentData.records.map { toItem(it, activeZone) } else emptyList(),
+            recentRecords = if (recentMatches) recentData.items else emptyList(),
+            recentGroupedItems = if (recentMatches) recentData.groupedItems else emptyList(),
             recentSummary = if (recentMatches && recentData.error == null) {
                 recentData.toSummary(activeZone)
             } else {
@@ -396,7 +483,12 @@ class HistoryViewModel(
         savedStateHandle[KEY_VIEW_MODE] = mode.name
     }
 
+    fun loadMoreRecent(displayed: Int) {
+        if (displayed == recentLimit.value) recentLimit.value = nextWindowSize(displayed)
+    }
+
     fun setRecentPeriod(period: RecentPeriod) {
+        if (period != recentPeriod.value) recentLimit.value = 50
         recentPeriod.value = period
         savedStateHandle[KEY_RECENT_PERIOD] = period.name
     }
@@ -446,19 +538,32 @@ class HistoryViewModel(
         recentRefresh.value += 1
     }
 
+    fun loadMoreDay(displayed: Int) {
+        if (displayed == dayLimit.value) dayLimit.value = nextWindowSize(displayed)
+    }
+
     private fun setSelectedDate(date: LocalDate?) {
+        if (date != selectedDate.value) dayLimit.value = 50
         selectedDate.value = date
         savedStateHandle[KEY_SELECTED_DATE] = date?.toString()
     }
 
     private fun toItem(record: SessionSummary, activeZone: ZoneId = zoneProvider()): HistorySessionItemUi {
+        val zdt = Instant.ofEpochMilli(record.measuredAt).atZone(activeZone)
+        val hour = zdt.hour
+        val minute = zdt.minute
+        val timeText = buildString(5) {
+            if (hour < 10) append('0')
+            append(hour)
+            append(':')
+            if (minute < 10) append('0')
+            append(minute)
+        }
         return HistorySessionItemUi(
             id = record.id,
             measuredAt = record.measuredAt,
-            measuredDate = record.measuredAt.toLocalDate(activeZone),
-            measuredAtText = Instant.ofEpochMilli(record.measuredAt)
-                .atZone(activeZone)
-                .format(DateTimeFormatter.ofPattern("HH:mm")),
+            measuredDate = zdt.toLocalDate(),
+            measuredAtText = timeText,
             avgBloodPressureText = "${record.avgSystolic}/${record.avgDiastolic}",
             avgPulseText = record.avgPulse?.toString() ?: "—",
             scene = record.scene,
@@ -477,15 +582,26 @@ class HistoryViewModel(
 
     private data class DayResult(
         val date: LocalDate? = null,
-        val records: List<SessionSummary> = emptyList(),
+        val items: List<HistorySessionItemUi> = emptyList(),
+        val avgSystolic: Int? = null,
+        val avgDiastolic: Int? = null,
         val error: String? = null
+    )
+
+    private data class RecentQuery(
+        val mode: HistoryViewMode,
+        val period: RecentPeriod,
+        val today: LocalDate,
+        val zone: ZoneId,
+        val refresh: Int
     )
 
     private data class RecentResult(
         val period: RecentPeriod? = null,
         val range: EpochMillisRange? = null,
         val zone: ZoneId? = null,
-        val records: List<SessionSummary> = emptyList(),
+        val items: List<HistorySessionItemUi> = emptyList(),
+        val groupedItems: List<RecentHistoryListItem> = emptyList(),
         val statistics: PeriodStatistics = PeriodStatistics(),
         val error: String? = null
     ) {
@@ -512,6 +628,7 @@ class HistoryViewModel(
 
     companion object {
         const val NO_NOTE_TEXT = "无备注"
+        private val DateHeaderFormatter = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)
         private const val KEY_VIEW_MODE = "history.viewMode"
         private const val KEY_RECENT_PERIOD = "history.recentPeriod"
         private const val KEY_MONTH = "history.displayedMonth"
@@ -523,3 +640,7 @@ class HistoryViewModel(
 }
 
 enum class TrendMetricType { SYSTOLIC, DIASTOLIC, BOTH }
+
+// Requery the complete visible prefix on invalidation. Doubling bounds cumulative
+// work while keeping edits, deletions and equal timestamps consistent across pages.
+internal fun nextWindowSize(size: Int): Int = (size.toLong() * 2).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()

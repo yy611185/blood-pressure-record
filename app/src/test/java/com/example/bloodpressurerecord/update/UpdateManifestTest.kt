@@ -55,25 +55,23 @@ class UpdateManifestTest {
         }
     }
 
-    @Test fun `explicit direct mirror is preferred without changing manifest URL or identity`() {
+    @Test fun `explicit direct mirror stays separate from manifest URL and identity`() {
         val base = UpdateManifest.parse(fixture)
         val direct = base.url.replace(UpdateUrls.HOST, "${UpdateUrls.DIRECT_HOST}:8443")
         val manifest = UpdateManifest.parse(add("\"mirrors\": [\"$direct\", \"${base.url}\"]"))
         assertEquals(base.url, manifest.url)
         assertEquals(direct, UpdateUrls.directDownload(manifest))
-        assertEquals(direct, UpdateUrls.preferredDownload(manifest))
         assertNull(UpdateUrls.directDownload(base))
         assertEquals(base.identity, manifest.identity)
         assertEquals(manifest, UpdateManifest.parse(manifest.encode()))
         invalid(fixture.replace(base.url, direct))
     }
 
-    @Test fun `browser download falls back to primary URL without a direct mirror`() {
+    @Test fun `a duplicate primary address does not expose a direct download`() {
         val base = UpdateManifest.parse(fixture)
         listOf(base, base.copy(mirrors = listOf(base.url))).forEach { manifest ->
-            val url = UpdateUrls.preferredDownload(manifest)
-            assertEquals(base.url, url)
-            UpdateUrls.validateMirror(url, manifest.version, manifest.apk)
+            assertEquals(base.url, manifest.url)
+            assertNull(UpdateUrls.directDownload(manifest))
         }
     }
 
@@ -82,13 +80,11 @@ class UpdateManifestTest {
         val direct = base.url.replace(UpdateUrls.HOST, "${UpdateUrls.DIRECT_HOST}:8443")
         listOf(listOf(direct, base.url), listOf(base.url, direct)).forEach { mirrors ->
             val manifest = base.copy(mirrors = mirrors)
-            val url = UpdateUrls.preferredDownload(manifest)
-            assertEquals(direct, url)
-            UpdateUrls.validateDirectApk(url, manifest.version, manifest.apk)
+            assertEquals(direct, UpdateUrls.directDownload(manifest))
         }
     }
 
-    @Test fun `browser download never prefers invalid direct mirrors`() {
+    @Test fun `direct download skips invalid mirror URLs`() {
         val base = UpdateManifest.parse(fixture)
         val direct = base.url.replace(UpdateUrls.HOST, "${UpdateUrls.DIRECT_HOST}:8443")
         listOf(
@@ -105,8 +101,7 @@ class UpdateManifestTest {
         ).forEach { invalid ->
             val manifest = base.copy(mirrors = listOf(invalid))
             assertNull(UpdateUrls.directDownload(manifest))
-            assertEquals(base.url, UpdateUrls.preferredDownload(manifest))
-            assertEquals(direct, UpdateUrls.preferredDownload(manifest.copy(mirrors = listOf(invalid, direct))))
+            assertEquals(direct, UpdateUrls.directDownload(manifest.copy(mirrors = listOf(invalid, direct))))
         }
     }
 

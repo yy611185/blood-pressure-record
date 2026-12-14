@@ -24,18 +24,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import com.example.bloodpressurerecord.ui.LocalReducedMotion
-import kotlinx.coroutines.CoroutineScope
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -43,15 +43,18 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.bloodpressurerecord.domain.calculator.TrendSeriesCalculator
+import com.example.bloodpressurerecord.domain.model.TrendAggregation
 import com.example.bloodpressurerecord.domain.model.TrendPoint
 import com.example.bloodpressurerecord.domain.model.TrendRange
 import com.example.bloodpressurerecord.domain.model.TrendSeries
 import com.example.bloodpressurerecord.domain.model.TrendYAxis
 import com.example.bloodpressurerecord.domain.model.displayLabel
+import com.example.bloodpressurerecord.ui.LocalReducedMotion
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
 
 /**
  * 趋势图的复位入口。
@@ -186,6 +189,177 @@ internal fun BindTrendChartController(controller: TrendChartController?) {
     }
 }
 
+/**
+ * Draw-phase mutable cache for a chart panel. Holds reusable scratch buffers,
+ * hysteresis Y-axis, cached Y/X axis TextLayoutResults, and crosshair cache so
+ * 120Hz pan/zoom executes purely in DrawScope with 0 Compose recompositions.
+ */
+internal class ChartDrawPhaseCache(initialYAxis: TrendYAxis) {
+    var currentYAxis: TrendYAxis = initialYAxis
+    val samples = ChartSamples()
+    val visibleRange = IntArray(2)
+    val strictRange = IntArray(2)
+    val bounds = IntArray(2)
+    val crosshairCache = CrosshairLabelCache()
+
+    // Cached Y-axis labels
+    private var cachedYAxis: TrendYAxis? = null
+    private var cachedPlotHeight: Float = -1f
+    private var cachedYColor: Color = Color.Unspecified
+    private var cachedDense: Boolean = false
+    private var cachedYDensity: Float = -1f
+    private var cachedYFontScale: Float = -1f
+    private var cachedYLabels: List<Pair<Int, TextLayoutResult>> = emptyList()
+
+    // Cached threshold lines
+    private var cachedThreshAxis: TrendYAxis? = null
+    private var cachedTargetSys: Int? = null
+    private var cachedTargetDia: Int? = null
+    private var cachedShowSys: Boolean = true
+    private var cachedShowDia: Boolean = true
+    private var cachedThresholds: List<ChartThresholdLine> = emptyList()
+
+    // Cached X-axis ticks + TextLayoutResult pool (keyed by formatted label text)
+    private var cachedTickStart: Long = Long.MIN_VALUE
+    private var cachedTickEnd: Long = Long.MIN_VALUE
+    private var cachedMaxTicks: Int = -1
+    private var cachedZoneId: ZoneId? = null
+    private var cachedShowTimeLabels: Boolean = false
+    private var cachedAggregation: TrendAggregation? = null
+    private var cachedTickColor: Color = Color.Unspecified
+    private var cachedTickDensity: Float = -1f
+    private var cachedTickFontScale: Float = -1f
+    private var cachedTicks: List<TrendTimeTick> = emptyList()
+    private var cachedTickLayouts: List<TextLayoutResult> = emptyList()
+    private val tickTextLayoutPool = HashMap<String, TextLayoutResult>(32)
+
+    fun resetAxis(axis: TrendYAxis) {
+        currentYAxis = axis
+        cachedYAxis = null
+        cachedThreshAxis = null
+    }
+
+    fun getYAxisLabels(
+        plotHeight: Float,
+        yAxis: TrendYAxis,
+        textMeasurer: TextMeasurer,
+        color: Color,
+        dense: Boolean,
+        density: Float,
+        fontScale: Float,
+        minGapPx: Float
+    ): List<Pair<Int, TextLayoutResult>> {
+        if (cachedYAxis == yAxis &&
+            cachedPlotHeight == plotHeight &&
+            cachedYColor == color &&
+            cachedDense == dense &&
+            cachedYDensity == density &&
+            cachedYFontScale == fontScale
+        ) {
+            return cachedYLabels
+        }
+        val style = TextStyle(color = color, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        val height = textMeasurer.measure(yAxis.max.toString(), style, softWrap = false).size.height
+        val labels = TrendChartMath.yAxisTickValues(
+            yAxis, plotHeight, height.toFloat(), minGapPx, dense
+        ).map { it to textMeasurer.measure(it.toString(), style, softWrap = false) }
+        cachedYAxis = yAxis
+        cachedPlotHeight = plotHeight
+        cachedYColor = color
+        cachedDense = dense
+        cachedYDensity = density
+        cachedYFontScale = fontScale
+        cachedYLabels = labels
+        return labels
+    }
+
+    fun getThresholdLines(
+        yAxis: TrendYAxis,
+        targetSystolic: Int?,
+        targetDiastolic: Int?,
+        showSystolic: Boolean,
+        showDiastolic: Boolean
+    ): List<ChartThresholdLine> {
+        if (cachedThreshAxis == yAxis &&
+            cachedTargetSys == targetSystolic &&
+            cachedTargetDia == targetDiastolic &&
+            cachedShowSys == showSystolic &&
+            cachedShowDia == showDiastolic
+        ) {
+            return cachedThresholds
+        }
+        val lines = buildThresholdLines(yAxis, targetSystolic, targetDiastolic, showSystolic, showDiastolic)
+        cachedThreshAxis = yAxis
+        cachedTargetSys = targetSystolic
+        cachedTargetDia = targetDiastolic
+        cachedShowSys = showSystolic
+        cachedShowDia = showDiastolic
+        cachedThresholds = lines
+        return lines
+    }
+
+    fun getTimeAxis(
+        startMillis: Long,
+        endMillis: Long,
+        maxTicks: Int,
+        zoneId: ZoneId,
+        showTimeLabels: Boolean,
+        aggregation: TrendAggregation,
+        axisColor: Color,
+        density: Float,
+        fontScale: Float,
+        textMeasurer: TextMeasurer
+    ): Pair<List<TrendTimeTick>, List<TextLayoutResult>> {
+        if (cachedTickColor != axisColor || cachedTickDensity != density || cachedTickFontScale != fontScale) {
+            tickTextLayoutPool.clear()
+            cachedTickColor = axisColor
+            cachedTickDensity = density
+            cachedTickFontScale = fontScale
+            cachedTickStart = Long.MIN_VALUE
+        }
+        if (cachedTickStart == startMillis &&
+            cachedTickEnd == endMillis &&
+            cachedMaxTicks == maxTicks &&
+            cachedZoneId == zoneId &&
+            cachedShowTimeLabels == showTimeLabels &&
+            cachedAggregation == aggregation
+        ) {
+            return cachedTicks to cachedTickLayouts
+        }
+        val ticks = TrendChartMath.timeTicks(
+            startMillis = startMillis,
+            endMillis = endMillis,
+            zoneId = zoneId,
+            maxTicks = maxTicks,
+            showTimeLabels = showTimeLabels,
+            aggregation = aggregation
+        )
+        if (tickTextLayoutPool.size > 96) tickTextLayoutPool.clear()
+        val style = TextStyle(color = axisColor, fontSize = 12.sp, lineHeight = 16.sp)
+        val layouts = ArrayList<TextLayoutResult>(ticks.size)
+        for (i in ticks.indices) {
+            val t = ticks[i]
+            val key = if (t.secondary != null) "${t.primary}\n${t.secondary}" else t.primary
+            val existing = tickTextLayoutPool[key]
+            val measured = existing ?: textMeasurer.measure(
+                text = key,
+                style = style,
+                softWrap = false
+            ).also { tickTextLayoutPool[key] = it }
+            layouts.add(measured)
+        }
+        cachedTickStart = startMillis
+        cachedTickEnd = endMillis
+        cachedMaxTicks = maxTicks
+        cachedZoneId = zoneId
+        cachedShowTimeLabels = showTimeLabels
+        cachedAggregation = aggregation
+        cachedTicks = ticks
+        cachedTickLayouts = layouts
+        return ticks to layouts
+    }
+}
+
 @Composable
 fun SessionTimeSeriesDualLineChart(
     series: TrendSeries,
@@ -201,12 +375,13 @@ fun SessionTimeSeriesDualLineChart(
     chartHeight: androidx.compose.ui.unit.Dp = 252.dp,
     showHint: Boolean = true,
     showTimeLabels: Boolean = false,
-    denseYAxis: Boolean = false
+    denseYAxis: Boolean = false,
+    precomputedIndex: TrendChartIndex? = null
 ) {
-    val points = remember(series.points) {
-        series.points.sortedWith(compareBy<TrendPoint> { it.timestamp }.thenBy { it.id })
+    val chartIndex = precomputedIndex ?: remember(series.points) {
+        TrendChartIndex.build(series.points)
     }
-    if (points.isEmpty()) {
+    if (chartIndex.size == 0) {
         TrendEmptyState(title = emptyTitle, modifier = modifier)
         return
     }
@@ -220,27 +395,25 @@ fun SessionTimeSeriesDualLineChart(
         ?: remember(series.range) { TrendTimeViewportState() }
     val gestureConfig = rememberChartGestureConfig()
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    var claimScroll by remember { mutableStateOf(false) }
     val sysPath = remember { Path() }
     val diaPath = remember { Path() }
     val haptics = LocalHapticFeedback.current
 
-    // 数据域：固定天数范围是自然周期窗口，「全部」是首条记录到当前时刻。
-    // 视窗夹取在域内，因此平移天然不会拖出真实数据。
     val domainStart = series.rangeStart
     val domainEnd = series.rangeEnd
     val domainSpanMillis = (domainEnd - domainStart).coerceAtLeast(1L)
 
-    // 数据域同步与复位信号严格拆分：避免 resetToken 自增反过来触发 updateSeries 取消刚启动的复位动画。
-    val activeResetToken = controller?.resetToken ?: 0
+    val drawCache = remember(series.range, series.aggregation) {
+        ChartDrawPhaseCache(series.yAxis)
+    }
+
     var localInitialized by remember(series.range) { mutableStateOf(false) }
-    var appliedResetToken by remember { mutableIntStateOf(activeResetToken) }
 
     LaunchedEffect(controller, series) {
         if (controller != null) {
             controller.updateSeries(series)
         } else {
-            val defaults = TrendChartMath.defaultViewport(points, series.range, domainStart, domainEnd)
+            val defaults = TrendChartMath.defaultViewport(chartIndex.points, series.range, domainStart, domainEnd)
             if (!localInitialized) {
                 viewport.reset(domainStart, domainEnd, defaults.first, defaults.second)
                 localInitialized = true
@@ -250,55 +423,12 @@ fun SessionTimeSeriesDualLineChart(
         }
     }
 
-    LaunchedEffect(activeResetToken) {
-        if (activeResetToken != appliedResetToken) {
-            claimScroll = false
-            appliedResetToken = activeResetToken
-        }
-    }
-
-    val viewportStart = viewport.startMillis()
-    val viewportEnd = viewport.endMillis()
-    val visiblePoints = remember(points, viewportStart, viewportEnd) {
-        TrendChartMath.visiblePoints(
-            points = points,
-            startInclusive = viewportStart,
-            endInclusive = viewportEnd,
-            alreadySorted = true
-        )
-    }
-    // 严格落在可视窗口内的点：节点密度、命中测试与竖向指示线取它，
-    // 避免把窗口外的点在边界处钳成一条竖直的点列。
-    val viewportPoints = remember(visiblePoints, viewportStart, viewportEnd) {
-        visiblePoints.filter { it.timestamp in viewportStart..viewportEnd }
-    }
-    // Y 轴随可视数据自适应：初始取该范围自身的轴，之后只由「可视点 + 上一帧轴」
-    // 决定（带滞回，避免拖动时逐帧抖动），始终不裁切可视数据。
-    // 时间窗口继续共享，但范围或粒度改变时必须重建对应的初始数值轴。
-    var yAxis by remember(series.range, series.aggregation) { mutableStateOf(series.yAxis) }
-    LaunchedEffect(visiblePoints, series.aggregation, targetSystolic, targetDiastolic) {
-        if (visiblePoints.isNotEmpty()) {
-            yAxis = TrendChartMath.stableYAxis(
-                yAxis,
-                visiblePoints,
-                targetSystolic,
-                targetDiastolic
-            )
-        }
-    }
-    // 手势回调不在组合作用域内，用 rememberUpdatedState 读取最新的 Y 轴与选中点，
-    // 否则 pointerInput 协程会一直用首次组合时的值做命中测试 / 触觉节流。
-    val latestYAxis by rememberUpdatedState(yAxis)
     val latestSelectedPoint by rememberUpdatedState(selectedPoint)
+    val selectedIndex = remember(chartIndex, selectedPoint?.id) {
+        chartIndex.indexOfId(selectedPoint?.id)
+    }
     val maxDrawPoints = remember(canvasSize.width) {
         (canvasSize.width / 2).coerceIn(MIN_DRAW_POINTS, MAX_DRAW_POINTS)
-    }
-    // 只降低绘制密度，不删除真实数据：极值点全部保留。
-    val renderPoints = remember(visiblePoints, maxDrawPoints, selectedPoint?.id) {
-        TrendChartMath.sampleShared(visiblePoints, maxDrawPoints, selectedPoint?.id)
-    }
-    val segmentIds = remember(visiblePoints) {
-        TrendChartMath.bloodPressureSegmentIds(visiblePoints, GAP_MILLIS)
     }
     val maxTicks = remember(canvasSize.width, density) {
         val plotWidthPx = if (canvasSize.width > 0) {
@@ -308,28 +438,9 @@ fun SessionTimeSeriesDualLineChart(
         }
         TrendChartMath.maxTickCount((plotWidthPx / (density.density * density.fontScale)).roundToInt())
     }
-    val axisTicks = remember(viewportStart, viewportEnd, maxTicks, zoneId, showTimeLabels, series.aggregation) {
-        TrendChartMath.timeTicks(
-            startMillis = viewportStart,
-            endMillis = viewportEnd,
-            zoneId = zoneId,
-            maxTicks = maxTicks,
-            showTimeLabels = showTimeLabels,
-            aggregation = series.aggregation
-        )
+    val axisLabelStyle = remember(palette.axis) {
+        TextStyle(color = palette.axis, fontSize = 12.sp, lineHeight = 16.sp)
     }
-    // 日期与时间作为一个完整文本块测量，行高、底部留白和横向避让使用同一尺寸。
-    val axisLabelStyle = TextStyle(color = palette.axis, fontSize = 12.sp, lineHeight = 16.sp)
-    val axisLabelLayouts = remember(axisTicks, axisLabelStyle, density) {
-        axisTicks.map { tick ->
-            textMeasurer.measure(
-                text = listOfNotNull(tick.primary, tick.secondary).joinToString("\n"),
-                style = axisLabelStyle,
-                softWrap = false
-            )
-        }
-    }
-    // 始终预留两行，缩放切换小时/日期刻度时绘图区和手势坐标保持不变。
     val axisBottomPadding = remember(axisLabelStyle, density) {
         with(density) {
             textMeasurer.measure("00:00\n00-00", axisLabelStyle, softWrap = false).size.height +
@@ -337,11 +448,13 @@ fun SessionTimeSeriesDualLineChart(
         }
     }
     val unitLabelStyle = MaterialTheme.typography.labelSmall
-    val yTickMeasureStyle = TextStyle(color = palette.axis, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    val (axisLeftPadding, idealTopPadding) = remember(yAxis.max, unitLabelStyle, yTickMeasureStyle, density) {
+    val yTickMeasureStyle = remember(palette.axis) {
+        TextStyle(color = palette.axis, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+    val (axisLeftPadding, idealTopPadding) = remember(series.yAxis.max, unitLabelStyle, yTickMeasureStyle, density) {
         with(density) {
             val unitSize = textMeasurer.measure("mmHg", unitLabelStyle, softWrap = false).size
-            val tickSample = textMeasurer.measure(maxOf(yAxis.max, 200).toString(), yTickMeasureStyle, softWrap = false).size
+            val tickSample = textMeasurer.measure(maxOf(series.yAxis.max, 200).toString(), yTickMeasureStyle, softWrap = false).size
             val leftPx = maxOf(38.dp.toPx(), tickSample.width + 10.dp.toPx())
             val topPx = maxOf(20.dp.toPx(), 2.dp.toPx() + unitSize.height + 4.dp.toPx() + tickSample.height / 2f)
             leftPx to topPx
@@ -366,7 +479,6 @@ fun SessionTimeSeriesDualLineChart(
     val chartDescription = remember(series, showSystolic, showDiastolic) {
         buildChartDescription(series, showSystolic, showDiastolic)
     }
-    val scrollClaim = rememberChartScrollClaim { claimScroll }
 
     val geometry = remember(canvasSize, density, axisBottomPadding, axisLeftPadding, axisTopPadding) {
         ChartGeometry.create(
@@ -384,6 +496,10 @@ fun SessionTimeSeriesDualLineChart(
         TrendChartMath.minSpanRatio(series.range, domainSpanMillis, geometry.plotWidth)
     }
 
+    val dashes = rememberChartDashes()
+    val latestGeometry by rememberUpdatedState(geometry)
+    val latestMinSpanRatio by rememberUpdatedState(minSpanRatio)
+
     Column(modifier = modifier) {
         Box(
             modifier = Modifier
@@ -392,18 +508,15 @@ fun SessionTimeSeriesDualLineChart(
                 .background(palette.nodeBackground, RoundedCornerShape(18.dp))
                 .onSizeChanged { canvasSize = it }
                 .semantics { contentDescription = chartDescription }
-                .nestedScroll(scrollClaim)
                 .trendChartPointerInput(
-                    points = points,
+                    chartIndex = chartIndex,
                     range = series.range,
                     domainStart = domainStart,
                     domainEnd = domainEnd,
                     viewport = viewport,
                     densityScale = density.density,
-                    axisBottomPadding = axisBottomPadding,
-                    axisLeftPadding = axisLeftPadding,
-                    axisTopPadding = axisTopPadding,
-                    yAxis = { latestYAxis },
+                    chartGeometry = { latestGeometry },
+                    yAxis = { drawCache.currentYAxis },
                     selectedPoint = { latestSelectedPoint },
                     onPointSelected = onPointSelected,
                     controller = controller,
@@ -413,14 +526,32 @@ fun SessionTimeSeriesDualLineChart(
                     showDiastolic = showDiastolic,
                     pulseMode = false,
                     nodeTouchRadiusPx = nodeTouchRadiusPx,
-                    minSpanRatio = minSpanRatio,
-                    setClaimScroll = { claimScroll = it }
+                    minSpanRatio = { latestMinSpanRatio }
                 )
         ) {
+            // Viewport state (startRatio/endRatio/revision) is read EXCLUSIVELY inside DrawScope ->
+            // 0 Compose recompositions during 120Hz pan, zoom, and viewport animations!
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val viewportStart = viewport.startMillis()
+                val viewportEnd = viewport.endMillis()
+                val hasVisible = chartIndex.visibleRangeExpanded(viewportStart, viewportEnd, drawCache.visibleRange)
+                val visStart = if (hasVisible) drawCache.visibleRange[0] else 0
+                val visEnd = if (hasVisible) drawCache.visibleRange[1] else 0
+
+                if (hasVisible && chartIndex.queryBpBounds(visStart, visEnd, drawCache.bounds)) {
+                    drawCache.currentYAxis = TrendChartMath.stableYAxisFromBounds(
+                        previous = drawCache.currentYAxis,
+                        pointsMin = drawCache.bounds[0],
+                        pointsMax = drawCache.bounds[1],
+                        targetSystolic = targetSystolic,
+                        targetDiastolic = targetDiastolic
+                    )
+                }
+                val activeYAxis = drawCache.currentYAxis
+
                 val currentGeometry = ChartGeometry.create(
                     size = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                    density = density.density,
+                    density = this.density,
                     bottomPadding = axisBottomPadding,
                     leftPadding = axisLeftPadding,
                     topPadding = axisTopPadding
@@ -431,22 +562,33 @@ fun SessionTimeSeriesDualLineChart(
                     domainEnd = domainEnd,
                     startRatio = viewport.startRatio,
                     endRatio = viewport.endRatio,
-                    yAxis = yAxis
+                    yAxis = activeYAxis
                 )
-                val thresholdLines = buildThresholdLines(
-                    yAxis = yAxis,
+                val yAxisLabels = drawCache.getYAxisLabels(
+                    plotHeight = currentGeometry.plotHeight,
+                    yAxis = activeYAxis,
+                    textMeasurer = textMeasurer,
+                    color = palette.axis,
+                    dense = denseYAxis,
+                    density = this.density,
+                    fontScale = this.fontScale,
+                    minGapPx = 7.dp.toPx()
+                )
+                drawYAxisGrid(currentGeometry, scaler, yAxisLabels, palette)
+
+                val thresholdLines = drawCache.getThresholdLines(
+                    yAxis = activeYAxis,
                     targetSystolic = targetSystolic,
                     targetDiastolic = targetDiastolic,
                     showSystolic = showSystolic,
                     showDiastolic = showDiastolic
                 )
 
-                drawYAxisGrid(currentGeometry, scaler, yAxis, textMeasurer, palette, dense = denseYAxis)
+                val renderCount = if (hasVisible) {
+                    drawCache.samples.update(chartIndex, visStart, visEnd, maxDrawPoints, selectedIndex, forPulse = false)
+                } else 0
+                val renderIndices = drawCache.samples.indices
 
-                // —— 数据层：严格裁剪在真实 Plot Area 内 ——
-                // 视野外邻点保持真实时间坐标，由裁剪限制可见部分，避免改变边缘曲线。
-                // 轴文字不在此范围内：Y 轴刻度画在 left 左侧、X 轴日期画在 bottom
-                // 下方，它们必须保持完整可见。
                 clipRect(
                     left = currentGeometry.left,
                     top = currentGeometry.top,
@@ -457,35 +599,99 @@ fun SessionTimeSeriesDualLineChart(
                         geometry = currentGeometry,
                         scaler = scaler,
                         lines = thresholdLines,
-                        palette = palette
+                        palette = palette,
+                        dashes = dashes
                     )
 
-                    // 手势期间照常绘制曲线，缩放/拖动有实时反馈。
                     if (showSystolic) {
-                        drawSeriesLine(renderPoints, segmentIds, scaler, palette.systolic, systolic = true, path = sysPath)
+                        drawSeriesLineIndexed(chartIndex, renderIndices, renderCount, scaler, palette.systolic, systolic = true, path = sysPath)
                     }
                     if (showDiastolic) {
-                        drawSeriesLine(renderPoints, segmentIds, scaler, palette.diastolic, systolic = false, path = diaPath)
+                        drawSeriesLineIndexed(chartIndex, renderIndices, renderCount, scaler, palette.diastolic, systolic = false, path = diaPath)
                     }
 
                     val selectedVisible = selectedPoint?.takeIf { point ->
                         point.timestamp in viewportStart..viewportEnd
                     }
                     selectedVisible?.let { point ->
-                        drawCrosshair(point, scaler, palette, textMeasurer, showSystolic, showDiastolic)
+                        drawCrosshair(
+                            point = point,
+                            scaler = scaler,
+                            palette = palette,
+                            textMeasurer = textMeasurer,
+                            showSystolic = showSystolic,
+                            showDiastolic = showDiastolic,
+                            crosshairDash = dashes.crosshair,
+                            cache = drawCache.crosshairCache
+                        )
                     }
 
-                    // 普通圆点随密度减少；高风险提示与选中节点独立保留。
-                    val nodeSpacing = currentGeometry.plotWidth /
-                        viewportPoints.size.coerceAtLeast(1)
-                    val showAllNodes = viewportPoints.size <= MAX_NODE_POINTS &&
-                        nodeSpacing >= MIN_NODE_SPACING_DP.dp.toPx()
-                    TrendChartMath.nodePoints(
-                        renderPoints, selectedPoint, showAllNodes, viewportStart, viewportEnd,
-                        minimumTimeSpacingMillis = ((viewportEnd - viewportStart) *
-                            MIN_NODE_SPACING_DP.dp.toPx() / currentGeometry.plotWidth).toLong()
-                    ).forEach { point ->
-                        val isPointSelected = selectedPoint?.id == point.id
+                    // Strict viewport count via O(log N) bounds (0 list allocations).
+                    val strictCount = if (chartIndex.strictViewportRange(viewportStart, viewportEnd, drawCache.strictRange)) {
+                        drawCache.strictRange[1] - drawCache.strictRange[0]
+                    } else 0
+                    val nodeSpacing = currentGeometry.plotWidth / strictCount.coerceAtLeast(1)
+                    val minNodeSpacingPx = MIN_NODE_SPACING_DP.dp.toPx()
+                    val showAllNodes = strictCount <= MAX_NODE_POINTS && nodeSpacing >= minNodeSpacingPx
+                    val minTimeSpacingMillis = ((viewportEnd - viewportStart) *
+                        minNodeSpacingPx / currentGeometry.plotWidth).toLong()
+
+                    val timestamps = chartIndex.timestamps
+                    val systolics = chartIndex.systolics
+                    val diastolics = chartIndex.diastolics
+                    val highRisks = chartIndex.highRiskFlags
+                    var prevNodeTs = Long.MIN_VALUE
+                    for (i in 0 until renderCount) {
+                        val idx = renderIndices[i]
+                        if (idx == selectedIndex) continue
+                        val ts = timestamps[idx]
+                        if (ts < viewportStart || ts > viewportEnd) continue
+                        val isHighRisk = highRisks[idx]
+                        if (!isHighRisk && !(showAllNodes && (prevNodeTs == Long.MIN_VALUE || ts - prevNodeTs >= minTimeSpacingMillis))) {
+                            continue
+                        }
+                        prevNodeTs = ts
+                        val x = scaler.xOfTime(ts)
+                        if (showSystolic) {
+                            val sys = systolics[idx]
+                            drawPointNode(
+                                x = x,
+                                y = scaler.yOfValue(sys),
+                                color = valueColor(
+                                    sys,
+                                    palette.systolic,
+                                    palette.outlier,
+                                    TrendSeriesCalculator.CHART_SAFE_MIN..TrendSeriesCalculator.CHART_SAFE_MAX
+                                ),
+                                backgroundColor = palette.nodeBackground,
+                                ringColor = palette.selectionRing,
+                                selected = false,
+                                highRisk = isHighRisk,
+                                highRiskColor = palette.outlier
+                            )
+                        }
+                        if (showDiastolic) {
+                            val dia = diastolics[idx]
+                            drawPointNode(
+                                x = x,
+                                y = scaler.yOfValue(dia),
+                                color = valueColor(
+                                    dia,
+                                    palette.diastolic,
+                                    palette.outlier,
+                                    20..200
+                                ),
+                                backgroundColor = palette.nodeBackground,
+                                ringColor = palette.selectionRing,
+                                selected = false,
+                                highRisk = isHighRisk,
+                                highRiskColor = palette.outlier
+                            )
+                        }
+                    }
+
+                    // Draw selected node last on top.
+                    selectedVisible?.let { point ->
                         val x = scaler.xOfTime(point.timestamp)
                         if (showSystolic) {
                             drawPointNode(
@@ -499,7 +705,7 @@ fun SessionTimeSeriesDualLineChart(
                                 ),
                                 backgroundColor = palette.nodeBackground,
                                 ringColor = palette.selectionRing,
-                                selected = isPointSelected,
+                                selected = true,
                                 highRisk = point.containsHighRiskReading,
                                 highRiskColor = palette.outlier
                             )
@@ -516,7 +722,7 @@ fun SessionTimeSeriesDualLineChart(
                                 ),
                                 backgroundColor = palette.nodeBackground,
                                 ringColor = palette.selectionRing,
-                                selected = isPointSelected,
+                                selected = true,
                                 highRisk = point.containsHighRiskReading,
                                 highRiskColor = palette.outlier
                             )
@@ -524,7 +730,18 @@ fun SessionTimeSeriesDualLineChart(
                     }
                 }
 
-                // 时间轴文字：位于 Plot Area 下方，不能被数据层裁剪连坐。
+                val (axisTicks, axisLabelLayouts) = drawCache.getTimeAxis(
+                    startMillis = viewportStart,
+                    endMillis = viewportEnd,
+                    maxTicks = maxTicks,
+                    zoneId = zoneId,
+                    showTimeLabels = showTimeLabels,
+                    aggregation = series.aggregation,
+                    axisColor = palette.axis,
+                    density = this.density,
+                    fontScale = this.fontScale,
+                    textMeasurer = textMeasurer
+                )
                 drawTimeAxisLabels(axisTicks, axisLabelLayouts, scaler, currentGeometry, palette)
             }
             Text(
@@ -535,12 +752,17 @@ fun SessionTimeSeriesDualLineChart(
             )
         }
 
-        if (showHint) Text(
-            text = buildHint(series),
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.hint
-        )
+        if (showHint) {
+            val hintText = remember(series.aggregation, chartIndex.hasAnyHighRisk) {
+                buildHint(series.aggregation, chartIndex.hasAnyHighRisk)
+            }
+            Text(
+                text = hintText,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.hint
+            )
+        }
     }
 }
 
@@ -553,12 +775,13 @@ fun SessionTimeSeriesPulseChart(
     controller: TrendChartController,
     modifier: Modifier = Modifier,
     chartHeight: androidx.compose.ui.unit.Dp = 252.dp,
-    showTimeLabels: Boolean = false
+    showTimeLabels: Boolean = false,
+    precomputedIndex: TrendChartIndex? = null
 ) {
-    val points = remember(series.points) {
-        series.points.sortedWith(compareBy<TrendPoint> { it.timestamp }.thenBy { it.id })
+    val chartIndex = precomputedIndex ?: remember(series.points) {
+        TrendChartIndex.build(series.points)
     }
-    if (points.none { it.pulse != null }) {
+    if (!chartIndex.hasAnyPulse) {
         TrendEmptyState(title = "这段时间暂无脉搏记录", modifier = modifier)
         return
     }
@@ -572,43 +795,26 @@ fun SessionTimeSeriesPulseChart(
     val gestureConfig = rememberChartGestureConfig()
     val haptics = LocalHapticFeedback.current
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    var claimScroll by remember { mutableStateOf(false) }
-    var appliedPulseResetToken by remember { mutableIntStateOf(controller.resetToken) }
-    LaunchedEffect(controller.resetToken) {
-        if (controller.resetToken != appliedPulseResetToken) {
-            claimScroll = false
-            appliedPulseResetToken = controller.resetToken
+    val pulsePath = remember { Path() }
+
+    val initialPulseAxis = remember(series.range, series.aggregation, chartIndex) {
+        val bounds = IntArray(2)
+        if (chartIndex.queryPulseBounds(0, chartIndex.size, bounds)) {
+            TrendChartMath.pulseYAxis(bounds[0], bounds[1])
+        } else {
+            TrendChartMath.pulseYAxis(chartIndex.firstPulseValue, chartIndex.firstPulseValue)
         }
     }
-    val scrollClaim = rememberChartScrollClaim { claimScroll }
-    val pulsePath = remember { Path() }
-    val viewportStart = viewport.startMillis()
-    val viewportEnd = viewport.endMillis()
-    val visiblePoints = remember(points, viewportStart, viewportEnd) {
-        TrendChartMath.visiblePoints(points, viewportStart, viewportEnd, alreadySorted = true)
+    val drawCache = remember(series.range, series.aggregation) {
+        ChartDrawPhaseCache(initialPulseAxis)
     }
-    val viewportPoints = remember(visiblePoints, viewportStart, viewportEnd) {
-        visiblePoints.filter { it.timestamp in viewportStart..viewportEnd }
-    }
-    var yAxis by remember(series.range, series.aggregation) {
-        mutableStateOf(TrendChartMath.stablePulseYAxis(null, points))
-    }
-    LaunchedEffect(visiblePoints, series.aggregation) {
-        yAxis = TrendChartMath.stablePulseYAxis(yAxis, visiblePoints)
-    }
-    val activeYAxis = yAxis ?: TrendChartMath.pulseYAxis(
-        points.firstNotNullOf { it.pulse }, points.firstNotNullOf { it.pulse }
-    )
-    val latestYAxis by rememberUpdatedState(activeYAxis)
+
     val latestSelectedPoint by rememberUpdatedState(selectedPoint)
+    val selectedIndex = remember(chartIndex, selectedPoint?.id) {
+        chartIndex.indexOfId(selectedPoint?.id)
+    }
     val maxDrawPoints = remember(canvasSize.width) {
         (canvasSize.width / 2).coerceIn(MIN_DRAW_POINTS, MAX_DRAW_POINTS)
-    }
-    val renderPoints = remember(visiblePoints, maxDrawPoints, selectedPoint?.id) {
-        TrendChartMath.samplePulse(visiblePoints, maxDrawPoints, selectedPoint?.id)
-    }
-    val segmentIds = remember(visiblePoints) {
-        TrendChartMath.pulseSegmentIds(visiblePoints, GAP_MILLIS)
     }
     val maxTicks = remember(canvasSize.width, density) {
         val plotWidthPx = if (canvasSize.width > 0) {
@@ -616,18 +822,8 @@ fun SessionTimeSeriesPulseChart(
         } else 0f
         TrendChartMath.maxTickCount((plotWidthPx / (density.density * density.fontScale)).roundToInt())
     }
-    val axisTicks = remember(viewportStart, viewportEnd, maxTicks, zoneId, showTimeLabels, series.aggregation) {
-        TrendChartMath.timeTicks(viewportStart, viewportEnd, zoneId, maxTicks, showTimeLabels, series.aggregation)
-    }
-    val axisLabelStyle = TextStyle(color = palette.axis, fontSize = 12.sp, lineHeight = 16.sp)
-    val axisLabelLayouts = remember(axisTicks, axisLabelStyle, density) {
-        axisTicks.map { tick ->
-            textMeasurer.measure(
-                text = listOfNotNull(tick.primary, tick.secondary).joinToString("\n"),
-                style = axisLabelStyle,
-                softWrap = false
-            )
-        }
+    val axisLabelStyle = remember(palette.axis) {
+        TextStyle(color = palette.axis, fontSize = 12.sp, lineHeight = 16.sp)
     }
     val axisBottomPadding = remember(axisLabelStyle, density) {
         with(density) {
@@ -639,11 +835,13 @@ fun SessionTimeSeriesPulseChart(
         canvasSize.height < axisBottomPadding + with(density) { 46.dp.toPx() }
     val pulseAxisBottomPadding = if (compactPulseAxis) with(density) { 8.dp.toPx() } else axisBottomPadding
     val pulseUnitStyle = MaterialTheme.typography.labelSmall
-    val pulseTickMeasureStyle = TextStyle(color = palette.axis, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    val (axisLeftPadding, idealTopPadding) = remember(activeYAxis.max, pulseUnitStyle, pulseTickMeasureStyle, density) {
+    val pulseTickMeasureStyle = remember(palette.axis) {
+        TextStyle(color = palette.axis, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+    val (axisLeftPadding, idealTopPadding) = remember(initialPulseAxis.max, pulseUnitStyle, pulseTickMeasureStyle, density) {
         with(density) {
             val unitSize = textMeasurer.measure("次/分", pulseUnitStyle, softWrap = false).size
-            val tickSample = textMeasurer.measure(maxOf(activeYAxis.max, 160).toString(), pulseTickMeasureStyle, softWrap = false).size
+            val tickSample = textMeasurer.measure(maxOf(initialPulseAxis.max, 160).toString(), pulseTickMeasureStyle, softWrap = false).size
             val leftPx = maxOf(38.dp.toPx(), tickSample.width + 10.dp.toPx())
             val topPx = maxOf(20.dp.toPx(), 2.dp.toPx() + unitSize.height + 4.dp.toPx() + tickSample.height / 2f)
             leftPx to topPx
@@ -678,8 +876,11 @@ fun SessionTimeSeriesPulseChart(
     val nodeTouchRadiusPx = remember(density) {
         with(density) { NODE_TOUCH_RADIUS.dp.toPx() }
     }
+    val dashes = rememberChartDashes()
+    val latestGeometry by rememberUpdatedState(geometry)
+    val latestMinSpanRatio by rememberUpdatedState(minSpanRatio)
     val description = remember(series) {
-        "脉搏趋势图，${series.range.title}，${series.aggregation.displayLabel()}，${series.points.count { it.pulse != null }} 个脉搏数据点，双指缩放，放大后横向拖动，长按查看数据，双击恢复"
+        "脉搏趋势图，${series.range.title}，${series.aggregation.displayLabel()}，${chartIndex.pulseCount} 个脉搏数据点，双指缩放，放大后横向拖动，长按查看数据，双击恢复"
     }
 
     Box(
@@ -689,18 +890,15 @@ fun SessionTimeSeriesPulseChart(
             .background(palette.nodeBackground, RoundedCornerShape(18.dp))
             .onSizeChanged { canvasSize = it }
             .semantics { contentDescription = description }
-            .nestedScroll(scrollClaim)
             .trendChartPointerInput(
-                points = points,
+                chartIndex = chartIndex,
                 range = series.range,
                 domainStart = series.rangeStart,
                 domainEnd = series.rangeEnd,
                 viewport = viewport,
                 densityScale = density.density,
-                axisBottomPadding = pulseAxisBottomPadding,
-                axisLeftPadding = axisLeftPadding,
-                axisTopPadding = axisTopPadding,
-                yAxis = { latestYAxis },
+                chartGeometry = { latestGeometry },
+                yAxis = { drawCache.currentYAxis },
                 selectedPoint = { latestSelectedPoint },
                 onPointSelected = onPointSelected,
                 controller = controller,
@@ -710,14 +908,28 @@ fun SessionTimeSeriesPulseChart(
                 showDiastolic = false,
                 pulseMode = true,
                 nodeTouchRadiusPx = nodeTouchRadiusPx,
-                minSpanRatio = minSpanRatio,
-                setClaimScroll = { claimScroll = it }
+                minSpanRatio = { latestMinSpanRatio }
             )
     ) {
         Canvas(Modifier.fillMaxSize()) {
+            val viewportStart = viewport.startMillis()
+            val viewportEnd = viewport.endMillis()
+            val hasVisible = chartIndex.visibleRangeExpanded(viewportStart, viewportEnd, drawCache.visibleRange)
+            val visStart = if (hasVisible) drawCache.visibleRange[0] else 0
+            val visEnd = if (hasVisible) drawCache.visibleRange[1] else 0
+
+            if (hasVisible && chartIndex.queryPulseBounds(visStart, visEnd, drawCache.bounds)) {
+                drawCache.currentYAxis = TrendChartMath.stablePulseYAxisFromBounds(
+                    previous = drawCache.currentYAxis,
+                    min = drawCache.bounds[0],
+                    max = drawCache.bounds[1]
+                )
+            }
+            val activeYAxis = drawCache.currentYAxis
+
             val currentGeometry = ChartGeometry.create(
                 IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                density.density,
+                this.density,
                 pulseAxisBottomPadding,
                 axisLeftPadding,
                 axisTopPadding
@@ -730,33 +942,106 @@ fun SessionTimeSeriesPulseChart(
                 endRatio = viewport.endRatio,
                 yAxis = activeYAxis
             )
-            drawYAxisGrid(currentGeometry, scaler, activeYAxis, textMeasurer, palette)
+            val yAxisLabels = drawCache.getYAxisLabels(
+                plotHeight = currentGeometry.plotHeight,
+                yAxis = activeYAxis,
+                textMeasurer = textMeasurer,
+                color = palette.axis,
+                dense = false,
+                density = this.density,
+                fontScale = this.fontScale,
+                minGapPx = 7.dp.toPx()
+            )
+            drawYAxisGrid(currentGeometry, scaler, yAxisLabels, palette)
+
+            val renderCount = if (hasVisible) {
+                drawCache.samples.update(chartIndex, visStart, visEnd, maxDrawPoints, selectedIndex, forPulse = true)
+            } else 0
+            val renderIndices = drawCache.samples.indices
+
             clipRect(currentGeometry.left, currentGeometry.top, currentGeometry.right, currentGeometry.bottom) {
-                drawPulseSeriesLine(renderPoints, segmentIds, scaler, palette.pulse, pulsePath)
-                selectedPoint?.takeIf { it.timestamp in viewportStart..viewportEnd }?.let { point ->
-                    drawCrosshair(point, scaler, palette, textMeasurer, false, false, pulseMode = true)
+                drawPulseSeriesLineIndexed(chartIndex, renderIndices, renderCount, scaler, palette.pulse, pulsePath)
+                val selectedVisible = selectedPoint?.takeIf { it.timestamp in viewportStart..viewportEnd }
+                selectedVisible?.let { point ->
+                    drawCrosshair(
+                        point = point,
+                        scaler = scaler,
+                        palette = palette,
+                        textMeasurer = textMeasurer,
+                        showSystolic = false,
+                        showDiastolic = false,
+                        crosshairDash = dashes.crosshair,
+                        pulseMode = true,
+                        cache = drawCache.crosshairCache
+                    )
                 }
 
-                val showAllNodes = viewportPoints.size <= MAX_NODE_POINTS &&
-                    currentGeometry.plotWidth / viewportPoints.size.coerceAtLeast(1) >= MIN_NODE_SPACING_DP.dp.toPx()
-                TrendChartMath.nodePoints(
-                    renderPoints, selectedPoint, showAllNodes, viewportStart, viewportEnd,
-                    minimumTimeSpacingMillis = ((viewportEnd - viewportStart) *
-                        MIN_NODE_SPACING_DP.dp.toPx() / currentGeometry.plotWidth).toLong()
-                ).filter { it.pulse != null }.forEach { point ->
+                val strictCount = if (chartIndex.strictViewportRange(viewportStart, viewportEnd, drawCache.strictRange)) {
+                    drawCache.strictRange[1] - drawCache.strictRange[0]
+                } else 0
+                val minNodeSpacingPx = MIN_NODE_SPACING_DP.dp.toPx()
+                val showAllNodes = strictCount <= MAX_NODE_POINTS &&
+                    currentGeometry.plotWidth / strictCount.coerceAtLeast(1) >= minNodeSpacingPx
+                val minTimeSpacingMillis = ((viewportEnd - viewportStart) *
+                    minNodeSpacingPx / currentGeometry.plotWidth).toLong()
+
+                val timestamps = chartIndex.timestamps
+                val pulses = chartIndex.pulses
+                val highRisks = chartIndex.highRiskFlags
+                var prevNodeTs = Long.MIN_VALUE
+                for (i in 0 until renderCount) {
+                    val idx = renderIndices[i]
+                    if (idx == selectedIndex) continue
+                    val pulse = pulses[idx]
+                    if (pulse == TrendChartIndex.NO_PULSE) continue
+                    val ts = timestamps[idx]
+                    if (ts < viewportStart || ts > viewportEnd) continue
+                    val isHighRisk = highRisks[idx]
+                    if (!isHighRisk && !(showAllNodes && (prevNodeTs == Long.MIN_VALUE || ts - prevNodeTs >= minTimeSpacingMillis))) {
+                        continue
+                    }
+                    prevNodeTs = ts
                     drawPointNode(
-                        x = scaler.xOfTime(point.timestamp),
-                        y = scaler.yOfValue(point.pulse!!),
+                        x = scaler.xOfTime(ts),
+                        y = scaler.yOfValue(pulse),
                         color = palette.pulse,
                         backgroundColor = palette.nodeBackground,
                         ringColor = palette.pulse,
-                        selected = point.id == selectedPoint?.id,
-                        highRisk = point.containsHighRiskReading,
+                        selected = false,
+                        highRisk = isHighRisk,
                         highRiskColor = palette.outlier
                     )
                 }
+                selectedVisible?.let { point ->
+                    point.pulse?.let { pulse ->
+                        drawPointNode(
+                            x = scaler.xOfTime(point.timestamp),
+                            y = scaler.yOfValue(pulse),
+                            color = palette.pulse,
+                            backgroundColor = palette.nodeBackground,
+                            ringColor = palette.pulse,
+                            selected = true,
+                            highRisk = point.containsHighRiskReading,
+                            highRiskColor = palette.outlier
+                        )
+                    }
+                }
             }
-            if (!compactPulseAxis) drawTimeAxisLabels(axisTicks, axisLabelLayouts, scaler, currentGeometry, palette)
+            if (!compactPulseAxis) {
+                val (axisTicks, axisLabelLayouts) = drawCache.getTimeAxis(
+                    startMillis = viewportStart,
+                    endMillis = viewportEnd,
+                    maxTicks = maxTicks,
+                    zoneId = zoneId,
+                    showTimeLabels = showTimeLabels,
+                    aggregation = series.aggregation,
+                    axisColor = palette.axis,
+                    density = this.density,
+                    fontScale = this.fontScale,
+                    textMeasurer = textMeasurer
+                )
+                drawTimeAxisLabels(axisTicks, axisLabelLayouts, scaler, currentGeometry, palette)
+            }
         }
         Text(
             text = "次/分",
@@ -767,10 +1052,10 @@ fun SessionTimeSeriesPulseChart(
     }
 }
 
-private fun buildHint(series: TrendSeries): String {
-    val granularity = series.aggregation.displayLabel()
+private fun buildHint(aggregation: com.example.bloodpressurerecord.domain.model.TrendAggregation, hasHighRisk: Boolean): String {
+    val granularity = aggregation.displayLabel()
     return "双指缩放，放大后单指拖动，双击复位；长按滑动逐点查看 · $granularity" +
-        if (series.points.any { it.containsHighRiskReading }) " · 圆环表示含高风险记录" else ""
+        if (hasHighRisk) " · 圆环表示含高风险记录" else ""
 }
 
 private fun buildChartDescription(
@@ -784,16 +1069,18 @@ private fun buildChartDescription(
         else -> "舒张压"
     }
     val granularity = series.aggregation.displayLabel()
-    val first = series.firstMeasuredAt?.let(::formatReadoutDateTime) ?: "—"
-    val last = series.lastMeasuredAt?.let(::formatReadoutDateTime) ?: "—"
+    val first = series.firstMeasuredAt?.let { formatReadoutDateTime(it, series.zoneId) } ?: "—"
+    val last = series.lastMeasuredAt?.let { formatReadoutDateTime(it, series.zoneId) } ?: "—"
     return "血压趋势折线图，$metric，$granularity，共 ${series.points.size} 个数据点，" +
         "样本区间 $first 至 $last。可双指缩放、放大后单指拖动、双击恢复默认视野，长按滑动逐点读数。"
 }
 
-private fun formatReadoutDateTime(millis: Long): String {
+private val chartReadoutFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+private fun formatReadoutDateTime(millis: Long, zoneId: ZoneId): String {
     return Instant.ofEpochMilli(millis)
-        .atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        .atZone(zoneId)
+        .format(chartReadoutFormatter)
 }
 
 @Composable
@@ -818,12 +1105,7 @@ private fun TrendEmptyState(title: String, modifier: Modifier = Modifier) {
 /** 触点命中节点的矩形热区半径：不要求精确点中视觉圆点。 */
 private const val NODE_TOUCH_RADIUS = 22
 
-/** 单击判定允许的最大移动（点按抖动容忍）。 */
-
-/** 收缩压/舒张压折线宽度：2dp 兼顾精细度与高 DPI 屏的可读性。 */
-
 private const val MIN_DRAW_POINTS = 60
 private const val MAX_DRAW_POINTS = 900
 private const val MIN_NODE_SPACING_DP = 10f
 private const val MAX_NODE_POINTS = 80
-private const val GAP_MILLIS = 2L * 24L * 60L * 60L * 1000L

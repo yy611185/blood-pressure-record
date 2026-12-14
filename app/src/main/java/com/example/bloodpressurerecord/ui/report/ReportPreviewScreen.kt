@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -65,6 +67,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -91,6 +94,12 @@ import com.example.bloodpressurerecord.ui.theme.AppMotion
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -105,20 +114,48 @@ fun ReportPreviewScreen(
     val context = LocalContext.current
     val share = remember(context, cache) { ReportShare(context, cache) }
     val renderer = remember(context) { PdfReportRenderer(context.getString(R.string.app_name)) }
-    val renderedPages = remember(artifact.file) { mutableStateMapOf<Int, Boolean>() }
+    val pdfPreviewSession = remember(artifact.file, artifact.cacheGeneration) {
+        SharedPdfPreviewSession(artifact.file)
+    }
+    LaunchedEffect(pdfPreviewSession) {
+        try {
+            awaitCancellation()
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { pdfPreviewSession.close() }
+        }
+    }
+    val density = LocalDensity.current
+    val previewWidthPx = with(density) {
+        (LocalConfiguration.current.screenWidthDp.dp - AppDimensions.pageHorizontalPadding * 2)
+            .coerceAtLeast(120.dp)
+            .roundToPx()
+    }.coerceIn(1, PREVIEW_MAX_WIDTH)
+    val renderedPages = remember(pdfPreviewSession) { mutableStateMapOf<Int, Boolean>() }
     var viewedSummaryPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var failedPreviewPath by rememberSaveable { mutableStateOf<String?>(null) }
     var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    // Restoring a scrolled list can leave the previously viewed summary off-screen.
+    // Revalidate the same file before allowing output, without marking a new file viewed.
+    LaunchedEffect(pdfPreviewSession, previewWidthPx) {
+        if (viewedSummaryPath != artifact.file.absolutePath || 0 in renderedPages) return@LaunchedEffect
+        val ready = try {
+            pdfPreviewSession.renderPage(0, previewWidthPx) != null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (0 !in renderedPages) renderedPages[0] = ready
+    }
     fun isRenderReady() = viewedSummaryPath == artifact.file.absolutePath &&
-        failedPreviewPath != artifact.file.absolutePath &&
-        renderedPages.isNotEmpty() && renderedPages.values.all { it }
+        renderedPages[0] == true && renderedPages.values.all { it }
 
     fun canStartOutput(): Boolean {
         val current = viewModel.uiState.value
-        return current.canExport && current.artifact === artifact && isRenderReady()
+        return current.canExport && current.artifact === artifact &&
+            cache.generation == artifact.cacheGeneration && isRenderReady()
     }
 
-    val canExport = state.canExport && isRenderReady()
+    val canExport = state.canExport && cache.generation == artifact.cacheGeneration && isRenderReady()
     val outputBusy = state.isSaving || state.selectingOutput != null
 
     // UX-07 & P2-07: 系统返回与顶栏返回在保存中保持一致门控，禁止穿透到 NavHost 取消复制或删除预览文件
@@ -142,7 +179,7 @@ fun ReportPreviewScreen(
         ActivityResultContracts.CreateDocument(ReportShare.PNG_MIME_TYPE)
     ) { uri ->
         viewModel.finishOutputSelection(ReportOutputKind.IMAGE, uri?.let { destination ->
-            { saved -> share.saveSummaryImage(saved.plan, renderer, destination) }
+            { saved -> share.saveSummaryImage(saved.plan, renderer, destination, saved.cacheGeneration) }
         })
     }
     fun chooseDestination(kind: ReportOutputKind, launch: () -> Unit) {
@@ -244,7 +281,7 @@ fun ReportPreviewScreen(
                                     val activity = context.reportActivity()
                                     try {
                                         if (activity == null) viewModel.showMessage("无法打开打印，请重新进入报告。")
-                                        else share.print(activity, artifact.plan, renderer)
+                                        else share.print(activity, artifact.plan, renderer, artifact.cacheGeneration)
                                     } catch (_: Exception) {
                                         viewModel.showMessage("无法打开打印，请重试。")
                                     }
@@ -302,7 +339,7 @@ fun ReportPreviewScreen(
             contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
+            item(key = "report:header", contentType = "header") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${state.period.startDate} 至 ${state.period.endDate} · 共 ${artifact.plan.pageCount} 页")
                     Text(
@@ -322,25 +359,35 @@ fun ReportPreviewScreen(
                 }
             }
             if (state.isGenerating || !state.hasCurrentPreview) {
-                item {
+                item(key = "report:status", contentType = "status") {
                     if (state.isGenerating && !reducedMotion) LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(if (state.isGenerating) "正在更新预览…" else "预览尚未更新，请重试。")
                     if (!state.isGenerating) OutlinedButton(onClick = viewModel::regeneratePreview) { Text("重试生成预览") }
                 }
             }
             if (state.hasCurrentPreview && !state.isGenerating) {
-                items((0 until artifact.plan.pageCount).toList(), key = { "${artifact.file.absolutePath}:$it" }) { index ->
+                items(
+                    count = artifact.plan.pageCount,
+                    key = { "${artifact.file.absolutePath}:$it" },
+                    contentType = { "pdf_page" }
+                ) { index ->
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("第 ${index + 1} 页", style = MaterialTheme.typography.labelLarge)
-                        PdfPagePreview(artifact.file, index) { ready ->
-                            renderedPages[index] = ready
-                            if (!ready) failedPreviewPath = artifact.file.absolutePath
-                            else if (index == 0) viewedSummaryPath = artifact.file.absolutePath
+                        key(pdfPreviewSession, previewWidthPx) {
+                            PdfPagePreview(
+                                session = pdfPreviewSession,
+                                index = index,
+                                widthPx = previewWidthPx,
+                                onRetry = { renderedPages.remove(index) }
+                            ) { ready ->
+                                renderedPages[index] = ready
+                                if (ready && index == 0) viewedSummaryPath = artifact.file.absolutePath
+                            }
                         }
                     }
                 }
             }
-            item {
+            item(key = "report:footer", contentType = "footer") {
                 OutlinedButton(
                     enabled = !outputBusy,
                     onClick = returnToOptions,
@@ -529,32 +576,96 @@ private fun Context.reportActivity(): Activity? {
 
 private data class PagePreview(val bitmap: Bitmap? = null, val failed: Boolean = false)
 
+/** The renderer owns its descriptor. Serialize both page rendering and close. */
+internal class SharedPdfPreviewSession(private val file: File) {
+    private val mutex = Mutex()
+    // Charge at least one quarter of the budget so small widths still retain at most four pages.
+    private val cache = object : LruCache<Long, Bitmap>(PDF_PREVIEW_CACHE_BYTES) {
+        override fun sizeOf(key: Long, value: Bitmap): Int =
+            maxOf(value.allocationByteCount, PDF_PREVIEW_CACHE_BYTES / 4)
+    }
+    private var renderer: PdfRenderer? = null
+    @Volatile
+    private var closed = false
+
+    fun getCached(index: Int, widthPx: Int): Bitmap? {
+        if (closed) return null
+        val key = cacheKey(index, widthPx)
+        return cache.get(key)?.takeUnless { it.isRecycled }
+    }
+
+    suspend fun renderPage(index: Int, widthPx: Int): Bitmap? = withContext(Dispatchers.IO) {
+        getCached(index, widthPx)?.let { return@withContext it }
+        mutex.withLock {
+            if (closed) return@withLock null
+            getCached(index, widthPx)?.let { return@withLock it }
+            val activeRenderer = renderer ?: run {
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                try {
+                    PdfRenderer(pfd).also { renderer = it }
+                } catch (failure: Throwable) {
+                    pfd.close()
+                    throw failure
+                }
+            }
+            activeRenderer.openPage(index).use { page ->
+                val height = (widthPx.toDouble() * page.height / page.width).toInt().coerceAtLeast(1)
+                val bitmap = createBitmap(widthPx, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                } catch (failure: Throwable) {
+                    bitmap.recycle()
+                    throw failure
+                }
+                // A fast scroll can cancel composition during the native render.
+                if (closed || !coroutineContext.isActive) {
+                    bitmap.recycle()
+                    coroutineContext.ensureActive()
+                    return@withLock null
+                }
+                cache.put(cacheKey(index, widthPx), bitmap)
+                bitmap
+            }
+        }
+    }
+
+    suspend fun close() {
+        closed = true
+        mutex.withLock {
+            cache.evictAll()
+            val active = renderer
+            renderer = null
+            active?.close()
+        }
+    }
+
+    private fun cacheKey(index: Int, widthPx: Int): Long = (index.toLong() shl 32) or (widthPx.toLong() and 0xFFFFFFFFL)
+}
+
 @Composable
-private fun PdfPagePreview(file: File, index: Int, onRendered: (Boolean) -> Unit) {
+private fun PdfPagePreview(
+    session: SharedPdfPreviewSession,
+    index: Int,
+    widthPx: Int,
+    onRetry: () -> Unit,
+    onRendered: (Boolean) -> Unit
+) {
     val reducedMotion = LocalReducedMotion.current
-    BoxWithConstraints(
+    Box(
         Modifier
             .fillMaxWidth()
             .aspectRatio(PREVIEW_PAGE_RATIO)
             .background(androidx.compose.ui.graphics.Color.White)
     ) {
-        val width = with(LocalDensity.current) { maxWidth.roundToPx() }.coerceIn(1, PREVIEW_MAX_WIDTH)
-        val preview by produceState(PagePreview(), file, index, width) {
+        var attempt by remember { mutableStateOf(0) }
+        val initialCached = remember(session, index, widthPx) { session.getCached(index, widthPx) }
+        val preview by produceState(PagePreview(bitmap = initialCached), session, index, widthPx, attempt) {
+            if (value.bitmap != null) return@produceState
+            value = PagePreview()
             value = try {
-                val bitmap = withContext(Dispatchers.IO) {
-                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                        PdfRenderer(descriptor).use { renderer ->
-                            renderer.openPage(index).use { page ->
-                                val height = (width.toDouble() * page.height / page.width).toInt().coerceAtLeast(1)
-                                createBitmap(width, height).also {
-                                    it.eraseColor(Color.WHITE)
-                                    page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                }
-                            }
-                        }
-                    }
-                }
-                PagePreview(bitmap)
+                val bitmap = session.renderPage(index, widthPx)
+                if (bitmap != null) PagePreview(bitmap) else PagePreview(failed = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -580,8 +691,12 @@ private fun PdfPagePreview(file: File, index: Int, onRendered: (Boolean) -> Unit
             )
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (preview.failed) Text("此页预览失败，请重新生成。", color = MaterialTheme.colorScheme.error)
-                else if (reducedMotion) Text("正在加载预览…") else CircularProgressIndicator()
+                if (preview.failed) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("此页预览失败。", color = MaterialTheme.colorScheme.error)
+                        OutlinedButton(onClick = { onRetry(); attempt++ }) { Text("重试本页") }
+                    }
+                } else if (reducedMotion) Text("正在加载预览…") else CircularProgressIndicator()
             }
         }
     }
@@ -589,3 +704,4 @@ private fun PdfPagePreview(file: File, index: Int, onRendered: (Boolean) -> Unit
 
 private const val PREVIEW_MAX_WIDTH = 1200
 private const val PREVIEW_PAGE_RATIO = 595f / 842f
+private const val PDF_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024

@@ -30,6 +30,9 @@ interface BloodPressureMeasurementDao {
     @Query("SELECT * FROM bp_measurements ORDER BY measuredAtMillis ASC")
     suspend fun getAll(): List<BloodPressureMeasurementEntity>
 
+    @Query("SELECT * FROM bp_measurements WHERE id >= :firstId ORDER BY id LIMIT :limit")
+    suspend fun exportPage(firstId: Long, limit: Int): List<BloodPressureMeasurementEntity>
+
     @Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = :tableName")
     suspend fun tableExists(tableName: String): Int
 

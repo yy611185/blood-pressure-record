@@ -58,6 +58,26 @@ interface MedicationDao {
     @Query("SELECT * FROM medication_intake_logs ORDER BY epochDay ASC, timeId ASC")
     suspend fun getAllLogs(): List<MedicationIntakeLogEntity>
 
+    @Query("""
+        SELECT * FROM medication_intake_logs
+        WHERE epochDay >= :day AND (:lastId IS NULL OR epochDay > :day
+            OR timeId > :time OR (timeId = :time AND id > :lastId))
+        ORDER BY epochDay, timeId, id LIMIT :limit
+    """)
+    suspend fun exportLogsPage(day: Long, time: Long, lastId: Long?, limit: Int): List<MedicationIntakeLogEntity>
+
+    @Transaction
+    suspend fun forEachExportLog(consume: (MedicationIntakeLogEntity) -> Unit) {
+        var cursor: MedicationIntakeLogEntity? = null
+        val pageSize = 512
+        while (true) {
+            val page = exportLogsPage(cursor?.epochDay ?: Long.MIN_VALUE, cursor?.timeId ?: 0L, cursor?.id, pageSize)
+            page.forEach(consume)
+            if (page.size < pageSize) return
+            cursor = page.last()
+        }
+    }
+
     @Query("SELECT * FROM medication_intake_logs WHERE medicationId = :medicationId ORDER BY epochDay ASC, timeId ASC, id ASC")
     suspend fun getLogsForMedication(medicationId: Long): List<MedicationIntakeLogEntity>
 
@@ -204,12 +224,16 @@ interface MedicationDao {
      */
     @Transaction
     suspend fun updateMedicationWithTimes(
-        medication: MedicationEntity,
+        id: Long,
+        name: String,
+        dosage: String,
+        enabled: Boolean,
         timeTexts: List<String>
     ): List<Long> {
-        updateMedication(medication)
+        val current = getMedication(id) ?: error("药品不存在")
+        updateMedication(current.copy(name = name, dosage = dosage, enabled = enabled))
         val desired = timeTexts.toSet()
-        val existing = getTimesForMedication(medication.id)
+        val existing = getTimesForMedication(id)
         val keptTexts = hashSetOf<String>()
         val deactivatedIds = mutableListOf<Long>()
         existing.sortedByDescending { it.active }.forEach { time ->
@@ -220,8 +244,8 @@ interface MedicationDao {
             }
         }
         desired.filterNot(keptTexts::contains).sorted().forEach { timeText ->
-            insertTime(MedicationTimeEntity(medicationId = medication.id, timeText = timeText))
+            insertTime(MedicationTimeEntity(medicationId = id, timeText = timeText))
         }
-        return deactivatedIds
+        return if (enabled) deactivatedIds else getTimesForMedication(id).map { it.id }
     }
 }

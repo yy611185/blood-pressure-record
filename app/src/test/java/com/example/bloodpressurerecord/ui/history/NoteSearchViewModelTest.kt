@@ -159,6 +159,25 @@ class NoteSearchViewModelTest {
         assertEquals(NoteSearchUiState("", NoteSearchContent.Idle), fresh.uiState.value)
     }
 
+    @Test
+    fun pagingKeepsOrderAndResetsOnNewQuery() = runTest {
+        val repo = SearchRepository { flowOf(List(105) { row("$it", "note") }) }
+        val vm = viewModel(repo)
+        vm.updateQuery("note")
+        advanceUntilIdle()
+        assertEquals(50, vm.resultIds().size)
+        vm.loadMore(50)
+        vm.loadMore(50)
+        advanceUntilIdle()
+        assertEquals(100, vm.resultIds().size)
+        vm.loadMore(100)
+        advanceUntilIdle()
+        assertEquals(List(105) { it.toString() }, vm.resultIds())
+        vm.updateQuery("not")
+        advanceUntilIdle()
+        assertEquals(50, vm.resultIds().size)
+    }
+
     private fun viewModel(
         repository: BloodPressureRepository,
         handle: SavedStateHandle = SavedStateHandle(),

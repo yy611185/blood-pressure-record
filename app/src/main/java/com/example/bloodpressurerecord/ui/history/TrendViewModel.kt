@@ -1,9 +1,11 @@
 package com.example.bloodpressurerecord.ui.history
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.bloodpressurerecord.data.repository.SettingsRepository
+import com.example.bloodpressurerecord.data.repository.TargetPressure
 import com.example.bloodpressurerecord.data.repository.TrendRepository
 import com.example.bloodpressurerecord.domain.calculator.TrendSeriesCalculator
 import com.example.bloodpressurerecord.domain.calculator.TrendAggregationCalculator
@@ -13,6 +15,7 @@ import com.example.bloodpressurerecord.domain.model.TrendRange
 import com.example.bloodpressurerecord.domain.model.TrendRecord
 import com.example.bloodpressurerecord.domain.model.TrendSeries
 import com.example.bloodpressurerecord.domain.model.TrendYAxis
+import com.example.bloodpressurerecord.domain.time.MeasurementTimestampValidator
 import com.example.bloodpressurerecord.domain.time.toEpochMillisRange
 import java.time.ZoneId
 import java.time.Instant
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
@@ -43,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+@Immutable
 data class TrendDayDetails(
     val point: TrendPoint,
     val records: List<TrendRecord> = emptyList(),
@@ -52,6 +57,7 @@ data class TrendDayDetails(
     val title: String = "测量记录"
 )
 
+@Immutable
 data class TrendUiState(
     val range: TrendRange = TrendRange.DAYS_30,
     val metric: TrendMetricType = TrendMetricType.BOTH,
@@ -75,7 +81,8 @@ data class TrendUiState(
     val targetDiastolic: Int? = null,
     val dayDetails: TrendDayDetails? = null,
     val insights: TrendInsights = TrendInsights(),
-    val zoneId: ZoneId = ZoneId.systemDefault()
+    val zoneId: ZoneId = ZoneId.systemDefault(),
+    val chartIndex: TrendChartIndex = TrendChartIndex.Empty
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -140,61 +147,100 @@ class TrendViewModel(
         }
     )
 
+    private val targetPressureFlow: Flow<Pair<Int?, Int?>> = settingsRepository.observeSettings()
+        .map { it.userProfile.targetSystolic to it.userProfile.targetDiastolic }
+        .distinctUntilChanged()
+
     // 查询边界随“今天”和系统时区滚动：上界取当天结束（半开区间），
-    // 打开页面后新增的记录能实时进入折线，跨零点或切换时区后各固定天数窗口自动前移。
-    private val seriesState = combine(
+    // 每日模式只读取自然日汇总，逐次模式保留原始记录。
+    private val rangeDataFlow: Flow<RangeData> = combine(
         selectedRange,
-        selectedAggregation,
-        todayTicks,
+        todayTicks.distinctUntilChanged(),
         activeZoneFlow,
-        preferenceReady
-    ) { range, aggregation, _, activeZone, ready ->
+        preferenceReady,
+        targetPressureFlow
+    ) { range, _, activeZone, ready, targets ->
         val today = Instant.ofEpochMilli(clockMillis()).atZone(activeZone).toLocalDate()
-        if (ready) SeriesQuery(range, aggregation, today, activeZone) else null
+        if (ready) RangeQuery(range, today, activeZone, targets.first, targets.second) else null
     }
         .filterNotNull()
-        .flatMapLatest { (range, aggregation, today, activeZone) ->
-        val anchorMillis = today.atStartOfDay(activeZone).toInstant().toEpochMilli()
-        val start = TrendSeriesCalculator.rangeStart(range, anchorMillis, activeZone)
-        val endExclusive = today.plusDays(1).atStartOfDay(activeZone).toInstant().toEpochMilli()
-        val previousStart = previousRangeStart(range, start, activeZone)
-        combine(
-            trendRepository.observeRecords(start, endExclusive),
-            if (previousStart == null) {
-                kotlinx.coroutines.flow.flowOf(emptyList<TrendRecord>())
+        // An explicit clock change must refresh the cutoff even within the same date and zone.
+        .combine(selectedAggregation) { query, aggregation -> query to aggregation }
+        .flatMapLatest { (query, aggregation) ->
+            val (range, today, activeZone, targetSystolic, targetDiastolic) = query
+            val anchorMillis = today.atStartOfDay(activeZone).toInstant().toEpochMilli()
+            val start = TrendSeriesCalculator.rangeStart(range, anchorMillis, activeZone)
+            // 录入容差可能跨过零点，查询需预留这段时间，再按当前时钟过滤。
+            val tomorrowStart = today.plusDays(1).atStartOfDay(activeZone).toInstant().toEpochMilli()
+            val endExclusive = MeasurementTimestampValidator.latestAllowed(tomorrowStart)
+            val previousStart = if (targetSystolic != null && targetDiastolic != null) {
+                previousRangeStart(range, start, activeZone)
             } else {
-                trendRepository.observeRecords(previousStart, start)
-            },
-            settingsRepository.observeSettings()
-        ) { records, previousRecords, settings ->
-            val now = clockMillis()
-            val currentRecords = records.filter { it.measuredAt in start until endExclusive && it.measuredAt <= now }
-            val targetSystolic = settings.userProfile.targetSystolic
-            val targetDiastolic = settings.userProfile.targetDiastolic
-            TrendSeriesState(
-                series = TrendAggregationCalculator.build(
-                    records = currentRecords,
-                    range = range,
-                    nowMillis = now,
-                    zoneId = activeZone,
-                    aggregation = aggregation,
-                    targetSystolic = targetSystolic,
-                    targetDiastolic = targetDiastolic
-                ).copy(zoneId = activeZone),
-                insights = TrendInsightCalculator.calculate(
+                null
+            }
+            if (aggregation == TrendAggregation.DAILY) {
+                val snapshots = trendRepository.dailyTrend(
+                    start, endExclusive, previousStart, activeZone, TargetPressure(targetSystolic, targetDiastolic)
+                )
+                if (snapshots != null) return@flatMapLatest snapshots.map { snapshot ->
+                    val projection = snapshot.project(range, activeZone, targetSystolic, targetDiastolic)
+                    RangeData(range, emptyList(), projection.insights, snapshot.now, targetSystolic,
+                        targetDiastolic, activeZone, aggregation, projection.series)
+                }.flowOn(computeContext)
+            }
+            combine(
+                trendRepository.observeRecords(start, endExclusive),
+                if (previousStart == null) {
+                    kotlinx.coroutines.flow.flowOf(emptyList<TrendRecord>())
+                } else {
+                    trendRepository.observeRecords(previousStart, start)
+                }
+            ) { records, previousRecords ->
+                val now = clockMillis()
+                val currentRecords = records.filter {
+                    it.measuredAt in start until endExclusive && !MeasurementTimestampValidator.isFuture(it.measuredAt, now)
+                }
+                val insights = TrendInsightCalculator.calculate(
                     records = currentRecords,
                     previousRecords = previousRecords,
                     targetSystolic = targetSystolic,
                     targetDiastolic = targetDiastolic,
                     zoneId = activeZone
-                ),
-                targetSystolic = targetSystolic,
-                targetDiastolic = targetDiastolic,
-                zoneId = activeZone
-            )
-        }.flowOn(computeContext)
-    }.onEach { seriesState ->
-        reconcileSelection(seriesState.series)
+                )
+                RangeData(
+                    range = range,
+                    records = currentRecords,
+                    insights = insights,
+                    nowMillis = now,
+                    targetSystolic = targetSystolic,
+                    targetDiastolic = targetDiastolic,
+                    zoneId = activeZone,
+                    aggregation = aggregation
+                )
+            }.flowOn(computeContext)
+        }
+
+    private val seriesState = rangeDataFlow.map { rangeData ->
+        val series = rangeData.projected ?: TrendAggregationCalculator.build(
+            records = rangeData.records,
+            range = rangeData.range,
+            nowMillis = rangeData.nowMillis,
+            zoneId = rangeData.zoneId,
+            aggregation = rangeData.aggregation,
+            targetSystolic = rangeData.targetSystolic,
+            targetDiastolic = rangeData.targetDiastolic
+        ).copy(zoneId = rangeData.zoneId)
+        val index = TrendChartIndex.build(series.points)
+        TrendSeriesState(
+            series = series,
+            chartIndex = index,
+            insights = rangeData.insights,
+            targetSystolic = rangeData.targetSystolic,
+            targetDiastolic = rangeData.targetDiastolic,
+            zoneId = rangeData.zoneId
+        )
+    }.flowOn(computeContext).onEach { seriesState ->
+        reconcileSelection(seriesState.series, seriesState.chartIndex)
     }
 
     val uiState: StateFlow<TrendUiState> = combine(
@@ -218,7 +264,8 @@ class TrendViewModel(
             targetDiastolic = seriesState.targetDiastolic,
             dayDetails = dayDetails,
             insights = seriesState.insights,
-            zoneId = seriesState.zoneId
+            zoneId = seriesState.zoneId,
+            chartIndex = seriesState.chartIndex
         )
     }.filter { state ->
         // 范围或粒度刚切换时等待对应计算结果，避免新控件与旧图表短暂混用。
@@ -295,9 +342,9 @@ class TrendViewModel(
 
     private fun applyAggregation(aggregation: TrendAggregation) {
         if (selectedAggregation.value == aggregation) return
-        val selected = uiState.value.series.points.firstOrNull {
-            it.id == displayOptions.value.selectedPointId
-        }
+        val currentState = uiState.value
+        val selectedIdx = currentState.chartIndex.indexOfId(displayOptions.value.selectedPointId)
+        val selected = if (selectedIdx >= 0) currentState.chartIndex.points[selectedIdx] else null
         if (selected?.aggregation == TrendAggregation.RAW) rememberRawRecord(selected.id)
         val timestamp = pendingSelectionMapping?.second ?: selectionTimestamp ?: selected?.timestamp
         pendingSelectionMapping = timestamp?.let { aggregation to it }
@@ -340,9 +387,10 @@ class TrendViewModel(
     fun selectNext() = selectAdjacent(1)
 
     private fun selectAdjacent(direction: Int) {
-        val points = uiState.value.series.points
+        val currentState = uiState.value
+        val points = currentState.series.points
         if (points.isEmpty()) return
-        val currentIndex = points.indexOfFirst { it.id == displayOptions.value.selectedPointId }
+        val currentIndex = currentState.chartIndex.indexOfId(displayOptions.value.selectedPointId)
             .takeIf { it >= 0 } ?: points.lastIndex
         val target = points.getOrNull(currentIndex + direction) ?: return
         selectPoint(target)
@@ -383,8 +431,8 @@ class TrendViewModel(
                 val sourceIds = point.sourceRecordIds.toSet()
                 val records = trendRepository.getRecords(startInclusive, endExclusive)
                     .filter { record ->
-                        record.measuredAt in startInclusive until endExclusive && record.measuredAt <= now &&
-                            (point.aggregation == TrendAggregation.RAW || record.id in sourceIds)
+                        record.measuredAt in startInclusive until endExclusive && !MeasurementTimestampValidator.isFuture(record.measuredAt, now) &&
+                            (point.aggregation == TrendAggregation.RAW || sourceIds.isEmpty() || record.id in sourceIds)
                     }.sortedWith(compareBy<TrendRecord> { it.measuredAt }.thenBy { it.id })
                 details.update { current ->
                     if (request != detailsRequest || current?.point?.id != point.id) current else current.copy(
@@ -424,6 +472,7 @@ class TrendViewModel(
         when {
             point == null -> rememberRawRecord(null)
             point.aggregation == TrendAggregation.RAW -> rememberRawRecord(point.id)
+            point.sourceRecordIds.isEmpty() && selectionTimestamp?.let { it in point.intervalStart until point.intervalEndExclusive } == true -> Unit
             originalRawRecordId !in point.sourceRecordIds -> rememberRawRecord(null)
         }
         selectionTimestamp = timestamp
@@ -432,7 +481,7 @@ class TrendViewModel(
         displayOptions.update { it.copy(selectedPointId = point?.id) }
     }
 
-    private fun reconcileSelection(series: TrendSeries) {
+    private fun reconcileSelection(series: TrendSeries, chartIndex: TrendChartIndex) {
         if (series.range != selectedRange.value || series.aggregation != selectedAggregation.value) return
         val mapping = pendingSelectionMapping
         if (mapping != null && mapping.first == series.aggregation) {
@@ -440,7 +489,8 @@ class TrendViewModel(
             if (series.points.isEmpty()) return
             val timestamp = mapping.second
             val target = if (series.aggregation == TrendAggregation.RAW) {
-                series.points.firstOrNull { it.id == originalRawRecordId }
+                val rawIdx = chartIndex.indexOfId(originalRawRecordId)
+                (if (rawIdx >= 0) chartIndex.points[rawIdx] else null)
                     ?: series.points.minByOrNull { kotlin.math.abs(it.timestamp - timestamp) }
             } else {
                 series.points.firstOrNull { timestamp in it.intervalStart until it.intervalEndExclusive }
@@ -456,7 +506,8 @@ class TrendViewModel(
             }
         } else {
             val selectedId = displayOptions.value.selectedPointId ?: return
-            val selected = series.points.firstOrNull { it.id == selectedId }
+            val selectedIdx = chartIndex.indexOfId(selectedId)
+            val selected = if (selectedIdx >= 0) chartIndex.points[selectedIdx] else null
             if (selected == null) {
                 writeSelection(null)
                 dismissDayDetails()
@@ -497,15 +548,29 @@ class TrendViewModel(
         val showTimeLabels: Boolean
     )
 
-    private data class SeriesQuery(
+    private data class RangeQuery(
         val range: TrendRange,
-        val aggregation: TrendAggregation,
         val today: LocalDate,
-        val zone: ZoneId
+        val zone: ZoneId,
+        val targetSystolic: Int?,
+        val targetDiastolic: Int?
+    )
+
+    private data class RangeData(
+        val range: TrendRange,
+        val records: List<TrendRecord>,
+        val insights: TrendInsights,
+        val nowMillis: Long,
+        val targetSystolic: Int?,
+        val targetDiastolic: Int?,
+        val zoneId: ZoneId,
+        val aggregation: TrendAggregation,
+        val projected: TrendSeries? = null
     )
 
     private data class TrendSeriesState(
         val series: TrendSeries,
+        val chartIndex: TrendChartIndex,
         val insights: TrendInsights,
         val targetSystolic: Int?,
         val targetDiastolic: Int?,

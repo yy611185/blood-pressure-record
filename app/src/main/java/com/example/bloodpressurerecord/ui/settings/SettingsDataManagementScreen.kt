@@ -72,6 +72,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
+private val LastExportTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm")
+
 @Composable
 fun SettingsDataManagementScreen(
     viewModel: SettingsViewModel,
@@ -580,12 +582,15 @@ fun SettingsDataManagementScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = MaterialTheme.typography.bodyLarge.lineHeight
                     )
-                    Text(
-                        text = uiState.lastSuccessfulExportAt?.let {
+                    val lastExportText = remember(uiState.lastSuccessfulExportAt) {
+                        uiState.lastSuccessfulExportAt?.let {
                             "上次成功导出：" + Instant.ofEpochMilli(it)
                                 .atZone(ZoneId.systemDefault())
-                                .format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm"))
-                        } ?: "上次成功导出：尚未导出",
+                                .format(LastExportTimeFormatter)
+                        } ?: "上次成功导出：尚未导出"
+                    }
+                    Text(
+                        text = lastExportText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

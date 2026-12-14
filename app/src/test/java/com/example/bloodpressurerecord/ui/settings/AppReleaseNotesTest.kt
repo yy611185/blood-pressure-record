@@ -22,6 +22,8 @@ class AppReleaseNotesTest {
         val next = AppReleaseNotes.forInstalledVersion("2.3.13", load).first()
         assertEquals("2.3.13", next.version)
         assertTrue(next.changes.any { it.contains("确认打卡") })
+        val current = AppReleaseNotes.forInstalledVersion("2.3.15-debug", load)
+        assertEquals(listOf("2.3.15", "2.3.14", "2.3.13", "2.3.12"), current.take(4).map { it.version })
     }
 
     @Test

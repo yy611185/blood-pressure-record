@@ -8,7 +8,8 @@ data class ReportUserProfile(val name: String?, val age: Int?)
 data class ReportMeasurement(
     val id: String, val measuredAt: Long, val systolic: Int, val diastolic: Int, val pulse: Int?,
     val averageStrategy: AverageStrategy = AverageStrategy.ALL,
-    val note: String? = null, val scene: String? = null
+    val note: String? = null, val scene: String? = null,
+    val containsHighRiskReading: Boolean = false
 )
 data class ReportMedicationTime(val id: Long, val timeText: String, val active: Boolean)
 data class ReportMedication(

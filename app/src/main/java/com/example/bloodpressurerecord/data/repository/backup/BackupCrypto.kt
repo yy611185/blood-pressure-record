@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.data.repository.backup
 
+import java.io.OutputStream
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -60,8 +61,35 @@ object BackupCrypto {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
         cipher.updateAAD(header)
-        val ciphertext = cipher.doFinal(plaintext)
-        return header + ciphertext
+        val output = ByteArray(HEADER_SIZE + cipher.getOutputSize(plaintext.size))
+        header.copyInto(output, 0)
+        val written = cipher.doFinal(plaintext, 0, plaintext.size, output, HEADER_SIZE)
+        return if (HEADER_SIZE + written == output.size) output else output.copyOf(HEADER_SIZE + written)
+    }
+
+    /**
+     * 流式加密到 [output]：先写入 38 字节 .bpx v1 头部并绑定为 GCM AAD，
+     * 再将 [writePlaintext] 写入的明文分块加密并追加 128 位认证标签，
+     * 输出与 [encrypt] 100% 字节格式兼容，且不在堆上保留完整明文副本。
+     */
+    fun encryptStream(
+        output: OutputStream,
+        passphrase: CharArray,
+        writePlaintext: (OutputStream) -> Unit
+    ) {
+        require(passphrase.isNotEmpty()) { "加密备份需要非空口令" }
+        val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
+        val nonce = ByteArray(NONCE_BYTES).also(random::nextBytes)
+        val header = buildHeader(FORMAT_VERSION, KDF_PBKDF2_HMAC_SHA256, ITERATIONS, salt, nonce)
+        val key = deriveKey(passphrase, salt, ITERATIONS)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
+        cipher.updateAAD(header)
+        output.write(header)
+        val cipherStream = GcmEncryptingOutputStream(output, cipher)
+        writePlaintext(cipherStream)
+        cipherStream.finish()
+        output.flush()
     }
 
     fun decrypt(container: ByteArray, passphrase: CharArray): ByteArray {
@@ -87,9 +115,8 @@ object BackupCrypto {
         offset += SALT_BYTES
         val nonce = container.copyOfRange(offset, offset + NONCE_BYTES)
         offset += NONCE_BYTES
-        val header = container.copyOfRange(0, offset)
-        val ciphertext = container.copyOfRange(offset, container.size)
-        if (ciphertext.size < GCM_TAG_BITS / 8) {
+        val ciphertextLength = container.size - offset
+        if (ciphertextLength < GCM_TAG_BITS / 8) {
             throw BackupContainerFormatException("加密备份内容已截断")
         }
         val key = try {
@@ -99,14 +126,48 @@ object BackupCrypto {
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
-        cipher.updateAAD(header)
+        cipher.updateAAD(container, 0, offset)
         return try {
-            cipher.doFinal(ciphertext)
+            cipher.doFinal(container, offset, ciphertextLength)
         } catch (throwable: GeneralSecurityException) {
             throw BackupPassphraseException(
                 "备份口令错误或文件已损坏，请重新输入。",
                 throwable
             )
+        }
+    }
+
+    private class GcmEncryptingOutputStream(
+        private val target: OutputStream,
+        private val cipher: Cipher
+    ) : OutputStream() {
+        private val singleByte = ByteArray(1)
+        private var finished = false
+
+        override fun write(b: Int) {
+            singleByte[0] = b.toByte()
+            write(singleByte, 0, 1)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            val encrypted = cipher.update(b, off, len)
+            if (encrypted != null && encrypted.isNotEmpty()) {
+                target.write(encrypted)
+            }
+        }
+
+        override fun flush() {
+            target.flush()
+        }
+
+        fun finish() {
+            if (finished) return
+            finished = true
+            val finalBlock = cipher.doFinal()
+            if (finalBlock != null && finalBlock.isNotEmpty()) {
+                target.write(finalBlock)
+            }
         }
     }
 

@@ -1,7 +1,9 @@
 package com.example.bloodpressurerecord.update
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.core.net.toUri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -22,7 +24,7 @@ fun rememberUpdatePlatformActions(
 ): UpdatePlatformActions {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsState()
-    val directUrl = state.manifest?.let(UpdateUrls::directDownload)
+    val hasDirectDownload = viewModel.newerManifest(state)?.let(UpdateUrls::directDownload) != null
 
     fun reportFailure(message: String) {
         viewModel.onBrowserOpenFailed(message)
@@ -32,12 +34,7 @@ fun rememberUpdatePlatformActions(
     fun openBrowser(url: String, validate: () -> Unit, onOpened: () -> Unit = {}) {
         try {
             validate()
-            // Resolve only browser apps, including when GitHub app links are enabled.
-            val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                selector = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)
-            }
-            context.startActivity(intent)
+            context.openInExternalBrowser(url)
             onOpened()
         } catch (_: IllegalArgumentException) {
             reportFailure("下载地址未通过安全检查，请使用 GitHub Releases 备用下载。")
@@ -50,10 +47,9 @@ fun rememberUpdatePlatformActions(
 
     return UpdatePlatformActions(
         download = {
-            viewModel.uiState.value.manifest?.let { manifest ->
-                val url = UpdateUrls.preferredDownload(manifest)
-                openBrowser(url,
-                    validate = { UpdateUrls.validateMirror(url, manifest.version, manifest.apk) },
+            viewModel.newerManifest(viewModel.uiState.value)?.let { manifest ->
+                openBrowser(manifest.url,
+                    validate = { UpdateUrls.validateApk(manifest.url, manifest.version, manifest.apk) },
                     onOpened = { viewModel.onBrowserOpened(manifest.versionCode) })
             }
         },
@@ -65,14 +61,52 @@ fun rememberUpdatePlatformActions(
                     viewModel.uiState.value.manifest?.let { viewModel.onBrowserOpened(it.versionCode) }
                 })
         },
-        openDirectDownload = directUrl?.let { url ->
+        openDirectDownload = if (hasDirectDownload) {
             {
-                viewModel.uiState.value.manifest?.let { manifest ->
-                    openBrowser(url,
-                        validate = { UpdateUrls.validateDirectApk(url, manifest.version, manifest.apk) },
-                        onOpened = { viewModel.onBrowserOpened(manifest.versionCode) })
+                viewModel.newerManifest(viewModel.uiState.value)?.let { manifest ->
+                    UpdateUrls.directDownload(manifest)?.let { url ->
+                        openBrowser(url,
+                            validate = { UpdateUrls.validateDirectApk(url, manifest.version, manifest.apk) },
+                            onOpened = { viewModel.onBrowserOpened(manifest.versionCode) })
+                    }
                 }
             }
-        }
+        } else null
     )
+}
+
+private fun Context.openInExternalBrowser(url: String) {
+    val webIntent = Intent(Intent.ACTION_VIEW, url.toUri())
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val browserIntent = Intent(webIntent).apply {
+        selector = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)
+    }
+    var failure: RuntimeException = try {
+        startActivity(browserIntent)
+        return
+    } catch (error: ActivityNotFoundException) {
+        error
+    } catch (error: SecurityException) {
+        error
+    }
+
+    // Probe generic HTTPS support so domain-specific app links don't become download handlers.
+    val probe = Intent(webIntent).setData("https://example.invalid/".toUri())
+    val browsers = packageManager.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
+        .filter { it.activityInfo.exported }
+        .map { it.activityInfo.packageName }
+        .filter { it != packageName }
+        .distinct()
+    for (browser in browsers) {
+        try {
+            startActivity(Intent(webIntent).setPackage(browser))
+            return
+        } catch (error: ActivityNotFoundException) {
+            failure = error
+        } catch (error: SecurityException) {
+            failure = error
+        }
+    }
+    throw failure
 }

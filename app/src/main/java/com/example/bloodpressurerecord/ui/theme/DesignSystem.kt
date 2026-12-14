@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.example.bloodpressurerecord.domain.model.BloodPressureCategory
 import androidx.compose.ui.unit.dp
 
 object AppSpacing {
@@ -161,18 +162,20 @@ data class BpGradePalette(
     val stage2: BpGradeVisual,
     val stage3: BpGradeVisual
 ) {
-    fun forCategory(category: String): BpGradeVisual = when {
-        category.equals("LOW", ignoreCase = true) || category.contains("偏低") -> low
-        category.equals("HIGH_NORMAL", ignoreCase = true) ||
-            category.equals("ELEVATED", ignoreCase = true) ||
-            category.contains("正常高值") -> highNormal
-        category.equals("STAGE1", ignoreCase = true) ||
-            category.contains("1级") || category.contains("一级") -> stage1
-        category.equals("STAGE2", ignoreCase = true) ||
-            category.contains("2级") || category.contains("二级") -> stage2
-        category.equals("STAGE3", ignoreCase = true) ||
-            category.contains("3级") || category.contains("三级") -> stage3
-        else -> normal
+    fun forCategory(category: String): BpGradeVisual {
+        val name = BloodPressureCategory.canonicalName(category)
+        return when {
+            name.equals("LOW", ignoreCase = true) || name.contains("偏低") -> low
+            name.equals("HIGH_NORMAL", ignoreCase = true) ||
+                name.contains("正常高值") -> highNormal
+            name.equals("STAGE1", ignoreCase = true) ||
+                name.contains("1级") || name.contains("一级") -> stage1
+            name.equals("STAGE2", ignoreCase = true) ||
+                name.contains("2级") || name.contains("二级") -> stage2
+            name.equals("STAGE3", ignoreCase = true) ||
+                name.contains("3级") || name.contains("三级") -> stage3
+            else -> normal
+        }
     }
 }
 

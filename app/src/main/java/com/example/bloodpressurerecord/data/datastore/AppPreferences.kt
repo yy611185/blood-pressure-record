@@ -2,10 +2,11 @@ package com.example.bloodpressurerecord.data.datastore
 
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 
 val Context.appDataStore by preferencesDataStore(name = "app_preferences")
 
@@ -29,4 +30,5 @@ object PreferenceKeys {
     val MEDICATION_CALENDAR_EVENTS_MAY_EXIST = booleanPreferencesKey("medication_calendar_events_may_exist")
     val SCHEDULED_MEDICATION_TIME_IDS = stringPreferencesKey("scheduled_medication_time_ids")
     val MEDICATION_ALARM_TRIGGERS = stringSetPreferencesKey("medication_alarm_triggers")
+    val LEGACY_CLEANUP_VERSION = intPreferencesKey("legacy_cleanup_version")
 }

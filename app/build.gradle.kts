@@ -124,12 +124,12 @@ dependencies {
     // 桌面小部件（Glance AppWidget，2×2/4×2/4×4 响应式布局）
     implementation("androidx.glance:glance-appwidget:1.1.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
-    // 5.4.0 之前的 OOXML 解析存在重复 ZIP 条目安全问题；备份导入必须使用修复版本。
-    implementation("org.apache.poi:poi-ooxml:5.5.1")
     baselineProfile(project(":baselineprofile"))
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    // POI edits exported workbooks in interoperability tests only.
+    androidTestImplementation("org.apache.poi:poi-ooxml:5.5.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:core-ktx:1.6.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

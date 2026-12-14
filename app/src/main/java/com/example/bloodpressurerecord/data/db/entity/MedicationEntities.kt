@@ -54,7 +54,14 @@ data class MedicationTimeEntity(
     ],
     indices = [
         Index(value = ["timeId", "epochDay"], unique = true),
-        Index("epochDay")
+        Index(
+            name = "index_medication_intake_logs_epochDay_timeId_id",
+            value = ["epochDay", "timeId", "id"]
+        ),
+        Index(
+            name = "index_medication_intake_logs_medicationId_epochDay_timeId_id",
+            value = ["medicationId", "epochDay", "timeId", "id"]
+        )
     ]
 )
 data class MedicationIntakeLogEntity(

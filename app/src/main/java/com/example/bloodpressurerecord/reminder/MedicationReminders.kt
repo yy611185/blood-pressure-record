@@ -152,9 +152,24 @@ internal class MedicationAlarmDay(date: LocalDate, time: LocalTime, zone: ZoneId
 private class MedicationReminderScheduler(private val context: Context) {
     private val alarmManager = context.getSystemService(AlarmManager::class.java)
 
-    fun ensure(timeId: Long, trigger: Long) {
-        val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
-        cancel(find(timeId, trigger, exact = !exact))
+    fun canScheduleExact(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+
+    fun ensure(timeId: Long, trigger: Long, exactAllowed: Boolean = canScheduleExact()) {
+        if (exactAllowed) {
+            try {
+                ensureAlarm(timeId, trigger, exact = true)
+                cancel(find(timeId, trigger, exact = false))
+                return
+            } catch (_: SecurityException) {
+                // 精确排程被拒绝时保留已有的非精确闹钟，或补排一个。
+            }
+        }
+        ensureAlarm(timeId, trigger, exact = false)
+        cancel(find(timeId, trigger, exact = true))
+    }
+
+    private fun ensureAlarm(timeId: Long, trigger: Long, exact: Boolean) {
         // 同一时段已在等待系统投递时，保留原来的非精确闹钟窗口。
         if (find(timeId, trigger, exact) != null) return
         val operation = requireNotNull(operation(timeId, trigger, exact, flags = 0))
@@ -200,23 +215,27 @@ private class MedicationReminderScheduler(private val context: Context) {
 
 class MedicationReminderCoordinator(
     private val context: Context,
-    private val medicationRepository: MedicationRepository
+    private val medicationRepository: MedicationRepository,
+    private val appSettingsStore: AppSettingsStore = AppSettingsStore(context)
 ) {
     private val calendarSync = MedicationCalendarSync(context)
-    private val appSettingsStore = AppSettingsStore(context)
     private val scheduler = MedicationReminderScheduler(context)
     private val alarmMutex = Mutex()
 
-    suspend fun cleanUnconfiguredCalendarEvents() = calendarSync.cleanUnconfiguredEvents()
+    suspend fun clearCalendarEvents() = calendarSync.cleanUnconfiguredEvents(requirePermission = true)
 
-    suspend fun clearCalendarEvents() = calendarSync.rebuild(emptyList())
+    suspend fun resyncCalendar() {
+        calendarSync.cleanUnconfiguredEvents()
+        calendarSync.rebuild(medicationRepository::getSlotsForDay)
+    }
 
     suspend fun resyncAlarms() {
         synchronize()
     }
 
     suspend fun resyncAll() {
-        calendarSync.rebuild(synchronize())
+        synchronize()
+        resyncCalendar()
     }
 
     // 与 receive 串行。删除先提交 Room，再在该边界取消通知。
@@ -238,8 +257,10 @@ class MedicationReminderCoordinator(
 
     suspend fun migrateLegacyNotifications() = alarmMutex.withLock {
         val manager = context.getSystemService(NotificationManager::class.java)
+        val active = manager.activeNotifications
+        if (active.isEmpty()) return@withLock
         val knownIds = medicationRepository.getAllTimeIds().map(MedicationReminders::notificationIdFor).toSet()
-        manager.activeNotifications.filter {
+        active.filter {
             it.notification.publicVersion == null &&
                 (it.tag?.startsWith("medication:") == true || (it.tag == null && it.id in knownIds))
         }.forEach { manager.cancel(it.tag, it.id) }
@@ -272,18 +293,22 @@ class MedicationReminderCoordinator(
         }
     }
 
-    private suspend fun synchronize(): List<MedicationSlot> = alarmMutex.withLock {
+    private suspend fun synchronize() = alarmMutex.withLock {
         val now = System.currentTimeMillis()
         val zone = ZoneId.systemDefault()
         val date = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
         val enabled = appSettingsStore.settingsFlow.first().medicationReminderEnabled
-        val slots = medicationRepository.getSlotsForDay(date)
         val old = appSettingsStore.medicationAlarms.first()
-        val triggers = buildMap {
-            if (enabled) for (slot in slots) {
-                val day = slot.alarmDay(date, zone) ?: continue
-                put(slot.timeId, day.pending(old.triggers[slot.timeId], now))
+        val triggers = if (enabled) {
+            val slots = medicationRepository.getSlotsForDay(date)
+            buildMap(slots.size) {
+                for (slot in slots) {
+                    val day = slot.alarmDay(date, zone) ?: continue
+                    put(slot.timeId, day.pending(old.triggers[slot.timeId], now))
+                }
             }
+        } else {
+            emptyMap()
         }
         val next = MedicationAlarmState(triggers, old.legacyIds.intersect(triggers.keys))
         val removedIds = (old.triggers.keys + old.legacyIds) - triggers.keys
@@ -291,19 +316,33 @@ class MedicationReminderCoordinator(
             MedicationReminders.cancelNotifications(context, removedIds)
         }
         if (!enabled) {
-            val allKnownIds = runCatching { medicationRepository.getAllTimeIds() }.getOrDefault(emptyList())
-            if (allKnownIds.isNotEmpty()) {
-                MedicationReminders.cancelNotifications(context, allKnownIds)
-            }
+            cancelAllActiveMedicationNotifications()
         }
         for ((id, trigger) in old.triggers) {
             if (triggers[id] != trigger) scheduler.cancel(id, trigger)
         }
         (old.legacyIds - next.legacyIds).forEach(scheduler::cancelLegacy)
         if (old != next) appSettingsStore.setMedicationAlarms(next)
-        ReminderNotifications.ensureChannel(context)
-        triggers.forEach { (id, trigger) -> scheduler.ensure(id, trigger) }
-        slots
+        if (triggers.isNotEmpty()) {
+            ReminderNotifications.ensureChannel(context)
+            val exactAllowed = scheduler.canScheduleExact()
+            triggers.forEach { (id, trigger) -> scheduler.ensure(id, trigger, exactAllowed) }
+        }
+    }
+
+    private fun cancelAllActiveMedicationNotifications() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val active = manager.activeNotifications
+        if (active.isEmpty()) return
+        for (statusBarNotification in active) {
+            val tag = statusBarNotification.tag
+            val id = statusBarNotification.id
+            if (tag?.startsWith("medication:") == true ||
+                (tag == null && id >= MedicationReminders.NOTIFICATION_ID_BASE)
+            ) {
+                manager.cancel(tag, id)
+            }
+        }
     }
 
     /** 旧版本广播没有预定时刻，仅在迁移标记仍存在时接受一次。 */

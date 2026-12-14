@@ -12,6 +12,7 @@ import com.example.bloodpressurerecord.ui.common.DockExpandThreshold
 import com.example.bloodpressurerecord.ui.common.DockScrollState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.runCurrent
@@ -60,6 +61,31 @@ class RootSnackbarCoordinatorTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun immediatePresenterAndCancelledScopeDoNotLeaveAnActiveSnackbar() = runTest {
+        val shown = mutableListOf<String>()
+        val dismissed = mutableListOf<Long>()
+        var finished = 0
+        val coordinator = RootSnackbarCoordinator(
+            scope = backgroundScope,
+            presenter = RootSnackbarPresenter { message, _, _ ->
+                shown += message
+                SnackbarResult.Dismissed
+            },
+            onUndoAction = {},
+            onUndoNaturalDismiss = { dismissed += it }
+        )
+        coordinator.onUndoPromptChanged(UndoPrompt(1L, "undo", 1))
+        coordinator.enqueueUndoFeedback(UndoFeedback("feedback", isError = false))
+        coordinator.showNormal(NormalSnackbarRequest("normal", onFinished = { finished++ }))
+        backgroundScope.cancel()
+        coordinator.showNormal(NormalSnackbarRequest("after cancellation", onFinished = { finished++ }))
+
+        assertEquals(listOf("undo", "feedback", "normal"), shown)
+        assertEquals(listOf(1L), dismissed)
+        assertEquals(2, finished)
     }
 
     @Test
@@ -330,7 +356,12 @@ class RootSnackbarCoordinatorTest {
 
         dock.onScrollablePositionChanged(null)
         dock.onScrollablePositionChanged(false)
-        assertTrue("Empty content or its initial layout must not expand the dock", dock.isCompact)
+        assertFalse("Losing scrollable content must expand the dock", dock.isCompact)
+        dock.nestedScrollConnection.onPostScroll(
+            consumed = Offset(0f, -28f),
+            available = Offset.Zero,
+            source = NestedScrollSource.UserInput
+        )
         dock.onScrollablePositionChanged(true)
 
         // 微小回拉（20px < 28px）不误展开（消除 18dp 轻微抖动弹开问题）

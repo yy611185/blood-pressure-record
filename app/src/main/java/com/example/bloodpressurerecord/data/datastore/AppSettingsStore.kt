@@ -7,8 +7,10 @@ import androidx.datastore.preferences.core.edit
 import com.example.bloodpressurerecord.domain.model.TrendAggregation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
@@ -95,11 +97,18 @@ class AppSettingsStore private constructor(
             TrendAggregation.DAILY.name -> TrendAggregation.DAILY
             else -> null
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setTrendAggregationPreference(aggregation: TrendAggregation) {
         require(aggregation == TrendAggregation.RAW || aggregation == TrendAggregation.DAILY)
         preferences.edit { it[PreferenceKeys.TREND_AGGREGATION] = aggregation.name }
+    }
+
+    suspend fun getLegacyCleanupVersion(): Int =
+        preferences.data.map { it[PreferenceKeys.LEGACY_CLEANUP_VERSION] ?: 0 }.first()
+
+    suspend fun setLegacyCleanupVersion(version: Int) {
+        preferences.edit { it[PreferenceKeys.LEGACY_CLEANUP_VERSION] = version }
     }
 
     val settingsFlow: Flow<AppSettings> = preferences.data.map { prefs ->
@@ -123,7 +132,7 @@ class AppSettingsStore private constructor(
             medicationCalendarCleanupPending = prefs[PreferenceKeys.MEDICATION_CALENDAR_ID] == null &&
                 eventsMayExist(prefs)
         )
-    }
+    }.distinctUntilChanged()
 
     suspend fun setLargeTextEnabled(enabled: Boolean) {
         preferences.edit { prefs ->
@@ -240,10 +249,10 @@ class AppSettingsStore private constructor(
         val legacyIds = prefs[PreferenceKeys.SCHEDULED_MEDICATION_TIME_IDS]
             .orEmpty().split(',').mapNotNull { it.trim().toLongOrNull() }.toSet()
         MedicationAlarmState(triggers, legacyIds)
-    }
+    }.distinctUntilChanged()
 
     /** 创建前记录，清理成功后清除；兼容旧版本已经开启日历同步的用户。 */
-    val calendarEventsMayExist: Flow<Boolean> = preferences.data.map(::eventsMayExist)
+    val calendarEventsMayExist: Flow<Boolean> = preferences.data.map(::eventsMayExist).distinctUntilChanged()
 
     private fun eventsMayExist(prefs: Preferences): Boolean =
         prefs[PreferenceKeys.MEDICATION_CALENDAR_EVENTS_MAY_EXIST]
@@ -321,9 +330,13 @@ class AppSettingsStore private constructor(
     suspend fun clearAll() {
         preferences.edit { prefs ->
             val pendingCalendarCleanup = eventsMayExist(prefs)
+            val alarmTriggers = prefs[PreferenceKeys.MEDICATION_ALARM_TRIGGERS]
+            val legacyAlarmIds = prefs[PreferenceKeys.SCHEDULED_MEDICATION_TIME_IDS]
             prefs.clear()
-            // 权限撤销时清空数据仍需保留后续清理外部日程的能力。
+            // 保留尚未清理的外部日程和闹钟标识，以便下次同步重试。
             if (pendingCalendarCleanup) prefs[PreferenceKeys.MEDICATION_CALENDAR_EVENTS_MAY_EXIST] = true
+            if (!alarmTriggers.isNullOrEmpty()) prefs[PreferenceKeys.MEDICATION_ALARM_TRIGGERS] = alarmTriggers
+            if (!legacyAlarmIds.isNullOrBlank()) prefs[PreferenceKeys.SCHEDULED_MEDICATION_TIME_IDS] = legacyAlarmIds
         }
     }
 }

@@ -57,6 +57,14 @@ class DesignTokensPhase1Test {
     }
 
     @Test
+    fun legacyCategoriesUseTheirCanonicalGradeInBothThemes() {
+        for (palette in listOf(LightBpGradePalette, DarkBpGradePalette)) {
+            assertEquals(palette.highNormal, palette.forCategory("elevated"))
+            assertEquals(palette.stage3, palette.forCategory("SEVERE"))
+        }
+    }
+
+    @Test
     fun darkLowGradeInkUsesApprovedHexAndAllSixGradesMeetTextContrast() {
         assertEquals(Color(0xFFA3A0DE), DarkBpGradePalette.low.ink)
         assertEquals(Color(0xFF8E8BC8), DarkBpGradePalette.low.mid)

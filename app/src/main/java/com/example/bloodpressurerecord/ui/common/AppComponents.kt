@@ -1,6 +1,7 @@
 package com.example.bloodpressurerecord.ui.common
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.LocalIndication
@@ -10,6 +11,7 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.FocusInteraction
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,12 +62,18 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.SemanticsModifierNode
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.invalidateLayer
 import androidx.compose.ui.node.invalidateSemantics
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -265,9 +273,9 @@ private class FocusRingNode(
 internal const val ReducedMotionPressedAlpha = 0.84f
 
 /**
- * 零重排按压缩放修饰符：仅驱动 GPU graphicsLayer，不改变外层触控热区。
- * 调用方应将 clickable / selectable / toggleable 置于本修饰符外侧以保证按下时命中坐标恒定；
- * 0x 减少动态效果下不启动弹簧协程，直接提供 0ms alpha = 0.84f 瞬时按压反馈。
+ * 零重排、零闲置协程按压缩放修饰符（Modifier.Node 实现）：
+ * - 仅在真正按下/松开时懒启动弹簧动画，静止态 0 Animatable、0 组合订阅、0 重组；
+ * - 0x 减少动态效果下不启动弹簧协程，直接提供 0ms alpha = 0.84f 瞬时按压反馈。
  */
 @Composable
 fun Modifier.pressableScale(
@@ -277,24 +285,140 @@ fun Modifier.pressableScale(
 ): Modifier {
     if (!enabled) return this
     val reducedMotion = LocalReducedMotion.current
-    val pressed by interactionSource.collectIsPressedAsState()
-    if (reducedMotion) {
-        return this.graphicsLayer {
-            scaleX = 1f
-            scaleY = 1f
-            alpha = if (pressed) ReducedMotionPressedAlpha else 1f
+    return this.then(
+        PressableScaleElement(
+            interactionSource = interactionSource,
+            pressedScale = pressedScale,
+            reducedMotion = reducedMotion
+        )
+    )
+}
+
+private data class PressableScaleElement(
+    val interactionSource: InteractionSource,
+    val pressedScale: Float,
+    val reducedMotion: Boolean
+) : ModifierNodeElement<PressableScaleNode>() {
+    override fun create(): PressableScaleNode = PressableScaleNode(
+        interactionSource = interactionSource,
+        pressedScale = pressedScale,
+        reducedMotion = reducedMotion
+    )
+
+    override fun update(node: PressableScaleNode) {
+        node.update(interactionSource, pressedScale, reducedMotion)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "pressableScale"
+        properties["pressedScale"] = pressedScale
+        properties["reducedMotion"] = reducedMotion
+    }
+}
+
+private class PressableScaleNode(
+    private var interactionSource: InteractionSource,
+    private var pressedScale: Float,
+    private var reducedMotion: Boolean
+) : Modifier.Node(), LayoutModifierNode {
+    private var isPressed = false
+    private var currentScale = 1f
+    private var collectJob: Job? = null
+    private var animJob: Job? = null
+    private var scaleAnim: Animatable<Float, *>? = null
+
+    override fun onAttach() {
+        startCollecting()
+    }
+
+    override fun onDetach() {
+        collectJob?.cancel()
+        collectJob = null
+        animJob?.cancel()
+        animJob = null
+        isPressed = false
+        currentScale = 1f
+    }
+
+    fun update(
+        interactionSource: InteractionSource,
+        pressedScale: Float,
+        reducedMotion: Boolean
+    ) {
+        val sourceChanged = this.interactionSource != interactionSource
+        val motionChanged = this.reducedMotion != reducedMotion
+        this.interactionSource = interactionSource
+        this.pressedScale = pressedScale
+        this.reducedMotion = reducedMotion
+        if (sourceChanged && isAttached) {
+            startCollecting()
+        } else if (motionChanged) {
+            if (reducedMotion) {
+                animJob?.cancel()
+                animJob = null
+                currentScale = 1f
+            }
+            invalidateLayer()
         }
     }
-    val scaleState = animateFloatAsState(
-        targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = AppMotion.springPress(reducedMotion = false),
-        label = "pressable_scale"
-    )
-    return this.graphicsLayer {
-        val s = scaleState.value
-        scaleX = s
-        scaleY = s
-        alpha = 1f
+
+    private fun startCollecting() {
+        collectJob?.cancel()
+        animJob?.cancel()
+        isPressed = false
+        currentScale = 1f
+        val source = interactionSource
+        collectJob = coroutineScope.launch {
+            val presses = ArrayList<PressInteraction.Press>(2)
+            source.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> presses.add(interaction)
+                    is PressInteraction.Release -> presses.remove(interaction.press)
+                    is PressInteraction.Cancel -> presses.remove(interaction.press)
+                }
+                setPressed(presses.isNotEmpty())
+            }
+        }
+    }
+
+    private fun setPressed(pressed: Boolean) {
+        if (isPressed == pressed) return
+        isPressed = pressed
+        if (reducedMotion) {
+            animJob?.cancel()
+            currentScale = 1f
+            invalidateLayer()
+            return
+        }
+        val target = if (pressed) pressedScale else 1f
+        val anim = scaleAnim ?: Animatable(currentScale).also { scaleAnim = it }
+        animJob?.cancel()
+        animJob = coroutineScope.launch {
+            anim.animateTo(target, AppMotion.springPress(reducedMotion = false)) {
+                currentScale = value
+                invalidateLayer()
+            }
+        }
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0) {
+                if (reducedMotion) {
+                    scaleX = 1f
+                    scaleY = 1f
+                    alpha = if (isPressed) ReducedMotionPressedAlpha else 1f
+                } else {
+                    scaleX = currentScale
+                    scaleY = currentScale
+                    alpha = 1f
+                }
+            }
+        }
     }
 }
 
@@ -492,12 +616,11 @@ fun StatusChip(
     modifier: Modifier = Modifier,
     status: BloodPressureVisualStatus? = null
 ) {
-    val reducedMotion = LocalReducedMotion.current
     val resolvedStatus = status ?: if (isAbnormal) BloodPressureVisualStatus.HIGH else BloodPressureVisualStatus.NORMAL
     val chip = bloodPressureChipColors(text, resolvedStatus, MaterialTheme.colorScheme, LocalBpGradePalette.current)
-    val container = appMotionColor(chip.container, reducedMotion, label = "chip_bg")
-    val content = appMotionColor(chip.content, reducedMotion, label = "chip_fg")
-    val dot = appMotionColor(chip.dot, reducedMotion, label = "chip_dot")
+    val container = chip.container
+    val content = chip.content
+    val dot = chip.dot
 
     Row(
         modifier = modifier

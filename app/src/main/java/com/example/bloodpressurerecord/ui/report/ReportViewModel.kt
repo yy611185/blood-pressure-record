@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.report
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.bloodpressurerecord.data.repository.ReportRepository
@@ -28,6 +29,7 @@ import kotlinx.coroutines.withContext
 
 enum class ReportOutputKind { PDF, IMAGE }
 
+@Immutable
 data class ReportUiState(
     val period: ReportPeriod,
     val periodPresetDays: Int? = 30,
@@ -251,6 +253,7 @@ class ReportViewModel(
     private fun beginGeneration() {
         val selected = _uiState.value
         val id = ++generationId
+        val cacheGeneration = generator.generation
         generationJob?.cancel()
         _uiState.update {
             it.copy(
@@ -275,7 +278,8 @@ class ReportViewModel(
                     }
                     return@launch
                 }
-                pending = generator.generate(report)
+                pending = generator.generate(report, cacheGeneration)
+                check(cacheGeneration == generator.generation) { "Report cache was cleared" }
                 if (id != generationId) {
                     discardSafely(pending)
                     pending = null

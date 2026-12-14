@@ -1,11 +1,11 @@
 package com.example.bloodpressurerecord.ui.home
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.bloodpressurerecord.R
 import com.example.bloodpressurerecord.data.repository.BloodPressureRepository
 import com.example.bloodpressurerecord.data.repository.BpZoneConfigRepository
-import com.example.bloodpressurerecord.data.repository.CalendarSessionSummary
 import com.example.bloodpressurerecord.data.repository.LatestSessionSummary
 import com.example.bloodpressurerecord.data.repository.MedicationRepository
 import com.example.bloodpressurerecord.data.repository.MedicationSlot
@@ -24,6 +24,9 @@ import com.example.bloodpressurerecord.domain.time.toLocalDate
 import com.example.bloodpressurerecord.domain.time.weekStartMonday
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +39,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.asSharedFlow
@@ -43,11 +47,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
 
+@Immutable
 data class DashboardUiState(
     val today: LocalDate = LocalDate.now(),
     val latest: LatestSessionSummary? = null,
@@ -56,6 +60,10 @@ data class DashboardUiState(
     val bpRange: BpRangeUiState = BpRangeUiState.Empty,
     val todayMorning: SessionSummary? = null,
     val todayEvening: SessionSummary? = null,
+    val todayMorningCount: Int = 0,
+    val todayEveningCount: Int = 0,
+    val todayMorningHighRisk: Boolean = false,
+    val todayEveningHighRisk: Boolean = false,
     /** 今日凌晨（00:00–04:59）与午后（12:00–17:59）记录，与趋势/报告早晚口径严格一致。 */
     val todayOtherSessions: List<SessionSummary> = emptyList(),
     /** 自然周（周一→周日，固定 7 天）的每日均值与打卡状态。 */
@@ -88,6 +96,7 @@ data class DashboardUiState(
     val loading: Boolean = true
 )
 
+@Immutable
 data class DashboardWeekDay(
     val date: LocalDate,
     val averageSystolic: Int? = null,
@@ -100,6 +109,7 @@ data class DashboardWeekDay(
         get() = averageSystolic != null && averageDiastolic != null
 }
 
+@Immutable
 data class MedicationFeedback(
     val slot: MedicationSlot,
     val taken: Boolean,
@@ -108,14 +118,35 @@ data class MedicationFeedback(
     val sequence: Long
 )
 
-private data class MeasurementSources(
+private data class ComputedMeasurements(
     val latest: LatestSessionSummary?,
     val latestSession: SessionRecord?,
     val bpRange: BpRangeUiState,
-    val zoneConfig: BpZoneConfig,
-    val todayStatistics: PeriodStatistics,
-    val recentSummaries: List<CalendarSessionSummary>,
-    val weekSummaries: List<SessionSummary>
+    val normalSystolicCut: Int,
+    val normalDiastolicCut: Int,
+    val isCustomBpZone: Boolean,
+    val todayMorning: SessionSummary?,
+    val todayEvening: SessionSummary?,
+    val todayMorningCount: Int,
+    val todayEveningCount: Int,
+    val todayMorningHighRisk: Boolean,
+    val todayEveningHighRisk: Boolean,
+    val todayOtherSessions: List<SessionSummary>,
+    val week: List<DashboardWeekDay>,
+    val weekAverageSystolic: Int?,
+    val weekAverageDiastolic: Int?,
+    val weekHighRiskCount: Int,
+    val todayCount: Int,
+    val todayAverageSystolic: Int?,
+    val todayAverageDiastolic: Int?,
+    val streakDays: Int,
+    val streakCapped: Boolean
+)
+
+private data class DashboardSettingsSlice(
+    val userName: String? = null,
+    val showTrendChart: Boolean = true,
+    val showBuddy: Boolean = true
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -127,7 +158,8 @@ class DashboardViewModel(
     private val settingsRepository: SettingsRepository? = null,
     zoneConfigRepository: BpZoneConfigRepository? = null,
     private val zoneProvider: () -> ZoneId = { zoneId },
-    timeChangeSignal: Flow<Unit> = emptyFlow()
+    timeChangeSignal: Flow<Unit> = emptyFlow(),
+    computeContext: CoroutineContext = Dispatchers.Default
 ) : ViewModel() {
     private val pendingMedicationCounts = MutableStateFlow<Map<Long, Int>>(emptyMap())
     private val medicationFeedbackEvents = MutableSharedFlow<MedicationFeedback>(extraBufferCapacity = 4)
@@ -168,45 +200,21 @@ class DashboardViewModel(
                     if (latest == null) flowOf(null to null)
                     else repository.observeSession(latest.id).map { latest to it }
                 }
-            val measurementSources = combine(
+            val computedMeasurements: Flow<ComputedMeasurements> = combine(
                 latestWithDetail,
                 zoneConfigFlow,
                 repository.observePeriodStatistics(todayRange.startInclusive, todayRange.endExclusive),
-                // 连续打卡与一周圆点：复用现有日历轻量投影，不新增数据层查询。
-                repository.observeCalendarSessionSummaries(streakStart, todayRange.endExclusive),
+                repository.observeRecordedDates(streakStart, todayRange.endExclusive, activeZone)
+                    .distinctUntilChanged(),
                 repository.observeSessionSummariesInRange(weekStart, todayRange.endExclusive)
-            ) { latestPair, config, todayStatistics, recentSummaries, weekSummaries ->
-                MeasurementSources(
-                    latest = latestPair.first,
-                    latestSession = latestPair.second,
-                    bpRange = buildBpRangeState(latestPair.first, config),
-                    zoneConfig = config,
-                    todayStatistics = todayStatistics,
-                    recentSummaries = recentSummaries,
-                    weekSummaries = weekSummaries
-                )
-            }
-            combine(
-                measurementSources,
-                medicationRepository?.observeSlotsForDay(today) ?: flowOf(emptyList<MedicationSlot>()),
-                settingsRepository?.observeSettings() ?: flowOf(SettingsBundle())
-            ) { measurements, medicationSlots, settings ->
-                val latest = measurements.latest
-                val latestSession = measurements.latestSession
-                val todayStatistics = measurements.todayStatistics
-                val recentSummaries = measurements.recentSummaries
-                val weekSummaries = measurements.weekSummaries
-                val recordedDates = recentSummaries
-                    .mapTo(hashSetOf()) { it.measuredAt.toLocalDate(activeZone) }
-                val todaySessions = weekSummaries
-                    .filter { it.measuredAt.toLocalDate(activeZone) == today }
-                    .sortedBy { it.measuredAt }
+            ) { latestPair, config, todayStatistics, recordedDates, weekSummaries ->
                 val weekByDate = weekSummaries.groupBy { it.measuredAt.toLocalDate(activeZone) }
+                val todaySessions = weekByDate[today].orEmpty().sortedBy { it.measuredAt }
                 val streak = streakDays(today, recordedDates)
-                val todayMorningSession = todaySessions.lastOrNull {
+                val todayMorningSessions = todaySessions.filter {
                     SessionStatisticsCalculator.isMorning(it.measuredAt, activeZone)
                 }
-                val todayEveningSession = todaySessions.lastOrNull {
+                val todayEveningSessions = todaySessions.filter {
                     SessionStatisticsCalculator.isEvening(it.measuredAt, activeZone)
                 }
                 val todayOther = todaySessions.filter {
@@ -224,13 +232,19 @@ class DashboardViewModel(
                     ?.average()
                     ?.roundToInt()
                 val weekHighRiskCount = weekSummaries.count { it.containsHighRiskReading }
-                DashboardUiState(
-                    today = today,
-                    latest = latest,
-                    latestSession = latestSession,
-                    bpRange = measurements.bpRange,
-                    todayMorning = todayMorningSession,
-                    todayEvening = todayEveningSession,
+                ComputedMeasurements(
+                    latest = latestPair.first,
+                    latestSession = latestPair.second,
+                    bpRange = buildBpRangeState(latestPair.first, config),
+                    normalSystolicCut = config.sys.cuts.normal,
+                    normalDiastolicCut = config.dia.cuts.normal,
+                    isCustomBpZone = config != BpZoneConfig.Default,
+                    todayMorning = todayMorningSessions.lastOrNull(),
+                    todayEvening = todayEveningSessions.lastOrNull(),
+                    todayMorningCount = todayMorningSessions.size,
+                    todayEveningCount = todayEveningSessions.size,
+                    todayMorningHighRisk = todayMorningSessions.any { it.containsHighRiskReading },
+                    todayEveningHighRisk = todayEveningSessions.any { it.containsHighRiskReading },
                     todayOtherSessions = todayOther,
                     week = naturalWeekDates(today).map { date ->
                         val sessions = weekByDate[date].orEmpty()
@@ -248,17 +262,55 @@ class DashboardViewModel(
                     weekAverageSystolic = weekAverageSystolic,
                     weekAverageDiastolic = weekAverageDiastolic,
                     weekHighRiskCount = weekHighRiskCount,
-                    normalSystolicCut = measurements.zoneConfig.sys.cuts.normal,
-                    normalDiastolicCut = measurements.zoneConfig.dia.cuts.normal,
-                    isCustomBpZone = measurements.zoneConfig != BpZoneConfig.Default,
-                    userName = settings.userProfile.name?.trim()?.takeIf { it.isNotEmpty() },
-                    showTrendChart = settings.appSettings.showTrendChart,
-                    showBuddy = settings.appSettings.showBuddy,
                     todayCount = todayStatistics.recordCount,
                     todayAverageSystolic = todayStatistics.averageSystolic?.roundToInt(),
                     todayAverageDiastolic = todayStatistics.averageDiastolic?.roundToInt(),
                     streakDays = streak,
-                    streakCapped = streak >= STREAK_WINDOW_DAYS.toInt(),
+                    streakCapped = streak >= STREAK_WINDOW_DAYS.toInt()
+                )
+            }.flowOn(computeContext)
+            val dashboardSettings: Flow<DashboardSettingsSlice> =
+                (settingsRepository?.observeSettings() ?: flowOf(SettingsBundle()))
+                    .map { settings ->
+                        DashboardSettingsSlice(
+                            userName = settings.userProfile.name?.trim()?.takeIf { it.isNotEmpty() },
+                            showTrendChart = settings.appSettings.showTrendChart,
+                            showBuddy = settings.appSettings.showBuddy
+                        )
+                    }
+                    .distinctUntilChanged()
+            combine(
+                computedMeasurements,
+                medicationRepository?.observeSlotsForDay(today) ?: flowOf(emptyList<MedicationSlot>()),
+                dashboardSettings
+            ) { measurements, medicationSlots, settings ->
+                DashboardUiState(
+                    today = today,
+                    latest = measurements.latest,
+                    latestSession = measurements.latestSession,
+                    bpRange = measurements.bpRange,
+                    todayMorning = measurements.todayMorning,
+                    todayEvening = measurements.todayEvening,
+                    todayMorningCount = measurements.todayMorningCount,
+                    todayEveningCount = measurements.todayEveningCount,
+                    todayMorningHighRisk = measurements.todayMorningHighRisk,
+                    todayEveningHighRisk = measurements.todayEveningHighRisk,
+                    todayOtherSessions = measurements.todayOtherSessions,
+                    week = measurements.week,
+                    weekAverageSystolic = measurements.weekAverageSystolic,
+                    weekAverageDiastolic = measurements.weekAverageDiastolic,
+                    weekHighRiskCount = measurements.weekHighRiskCount,
+                    normalSystolicCut = measurements.normalSystolicCut,
+                    normalDiastolicCut = measurements.normalDiastolicCut,
+                    isCustomBpZone = measurements.isCustomBpZone,
+                    userName = settings.userName,
+                    showTrendChart = settings.showTrendChart,
+                    showBuddy = settings.showBuddy,
+                    todayCount = measurements.todayCount,
+                    todayAverageSystolic = measurements.todayAverageSystolic,
+                    todayAverageDiastolic = measurements.todayAverageDiastolic,
+                    streakDays = measurements.streakDays,
+                    streakCapped = measurements.streakCapped,
                     medicationSlots = medicationSlots,
                     loading = false
                 )

@@ -12,6 +12,7 @@ import com.example.bloodpressurerecord.domain.model.DayNightAverage
 import com.example.bloodpressurerecord.domain.model.TrendRange
 import com.example.bloodpressurerecord.domain.model.TrendAggregation
 import com.example.bloodpressurerecord.ui.home.MainDispatcherRule
+import com.example.bloodpressurerecord.domain.time.MeasurementTimestampValidator
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -118,7 +119,7 @@ class TrendViewModelTest {
             "trend.viewportEnd" to viewportEnd
         ))
         val repo = FakeTrendRepository().apply {
-            records.value = listOf(record("early", early), record("late", late), record("future", now + 1))
+            records.value = listOf(record("early", early), record("late", late), record("future", MeasurementTimestampValidator.latestAllowed(now) + 1L))
         }
         // 在记录加载前再次重建，待恢复的时间映射也必须仍然存在。
         val pendingMigration = TrendViewModel(
@@ -440,6 +441,45 @@ class TrendViewModelTest {
     }
 
     @Test
+    fun sameDayClockRollbackRefreshesTheCutoffWithoutADatabaseWrite() = runTest {
+        val today = LocalDate.of(2026, 7, 25)
+        var now = today.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val signal = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val repo = FakeTrendRepository().apply { records.value = listOf(record("noon", now)) }
+        val vm = TrendViewModel(repo, FakeSettingsRepository(), { now }, zone,
+            UnconfinedTestDispatcher(testScheduler), flowOf(today), timeChangeSignal = signal)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.series.rawRecordCount)
+        now -= 3_600_000L
+        signal.emit(Unit)
+        advanceUntilIdle()
+        assertEquals(0, vm.uiState.value.series.rawRecordCount)
+    }
+
+    @Test
+    fun `零点前录入容差内的次日记录可绘制并打开明细`() = runTest {
+        val today = LocalDate.of(2026, 7, 25)
+        val midnight = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val now = midnight - 1L
+        val allowed = MeasurementTimestampValidator.latestAllowed(now)
+        val repo = FakeTrendRepository().apply {
+            records.value = listOf(record("allowed", allowed), record("future", allowed + 1L))
+        }
+        val vm = TrendViewModel(repo, FakeSettingsRepository(), { now }, zone,
+            UnconfinedTestDispatcher(testScheduler), flowOf(today))
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
+        advanceUntilIdle()
+        val series = vm.uiState.value.series
+        val point = series.points.single()
+        assertEquals(listOf("allowed"), point.sourceRecordIds)
+        assertEquals(allowed, series.rangeEnd)
+        vm.openPointDetails(point)
+        advanceUntilIdle()
+        assertEquals(listOf("allowed"), vm.uiState.value.dayDetails?.records?.map { it.id })
+    }
+
+    @Test
     fun `打开趋势页之后新增的记录会进入折线`() = runTest {
         val today = LocalDate.of(2026, 7, 25)
         val openedAt = today.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
@@ -496,7 +536,7 @@ class TrendViewModelTest {
                     record("previous", previousStart).copy(systolic = 160, diastolic = 100),
                     record("boundary", start).copy(systolic = 120, diastolic = 80),
                     record("today", now).copy(systolic = 130, diastolic = 84),
-                    record("future", now + 1)
+                    record("future", MeasurementTimestampValidator.latestAllowed(now) + 1L)
                 )
             }
             val settings = FakeSettingsRepository(UserProfile(targetSystolic = 135, targetDiastolic = 85))

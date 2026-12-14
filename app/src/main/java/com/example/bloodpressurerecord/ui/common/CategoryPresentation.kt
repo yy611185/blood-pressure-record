@@ -20,11 +20,10 @@ object CategoryPresentation {
      * 数据库/备份中的分级字符串转中文标签。
      * 兼容 v5 迁移前的旧命名（ELEVATED/SEVERE），未知值原样返回。
      */
-    fun label(category: String): String = when (category.uppercase()) {
-        "ELEVATED" -> label(BloodPressureCategory.HIGH_NORMAL)
-        "SEVERE" -> label(BloodPressureCategory.STAGE3)
-        else -> BloodPressureCategory.entries
-            .firstOrNull { it.name == category.uppercase() }
+    fun label(category: String): String {
+        val name = BloodPressureCategory.canonicalName(category)
+        return BloodPressureCategory.entries
+            .firstOrNull { it.name.equals(name, ignoreCase = true) }
             ?.let(::label)
             ?: category
     }

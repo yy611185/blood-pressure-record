@@ -11,6 +11,23 @@ class ReportLayoutPlannerTest {
     private val metrics = ReportTextMetrics { text, size, _ -> text.codePointCount(0, text.length) * size }
     private val spec = ReportLayoutSpec()
 
+    @Test fun summaryStopsMeasuringAfterVisibleLinesWithoutDroppingDetail() {
+        val records = List(365) { index ->
+            record("$index", day = date.minusDays(index.toLong())).copy(note = "n")
+        }
+        var prefixes = 0
+        val counting = ReportTextMetrics { text, size, bold ->
+            if (bold && text.endsWith("] ")) prefixes++
+            metrics.width(text, size, bold)
+        }
+        val plan = ReportLayoutPlanner.plan(report(365, records), spec, counting)
+        val summary = plan.pages.first() as ReportPage.Summary
+        assertEquals(spec.summaryNoteLines, prefixes)
+        assertEquals(365 - spec.summaryNoteLines, summary.hiddenNoteCount)
+        val rows = plan.pages.filterIsInstance<ReportPage.DailyDetail>().flatMap { it.rows }
+        assertEquals(365, rows.count { it.noteText.endsWith("n") })
+    }
+
     @Test fun `30和31天分页边界以及90和365天页数`() {
         listOf(30 to 2, 31 to 3, 90 to 4, 365 to 14).forEach { (days, expected) ->
             val records = (0 until days).flatMap { offset ->
@@ -102,7 +119,7 @@ class ReportLayoutPlannerTest {
 
     @Test fun `长备注换行补充和其他时段不丢失并计入总页数`() {
         val note = "需要完整保留的备注".repeat(40) + "\n下一行🙂"
-        val plan = ReportLayoutPlanner.plan(report(30, listOf(record("long").copy(note = note), record("other", 12))), spec, metrics)
+        val plan = ReportLayoutPlanner.plan(report(30, listOf(record("long").copy(note = note), record("other", 12).copy(containsHighRiskReading = true))), spec, metrics)
         val detail = plan.pages.filterIsInstance<ReportPage.DailyDetail>().flatMap { it.rows }.last()
         assertTrue(detail.noteText.endsWith("…"))
         val lines = plan.pages.filterIsInstance<ReportPage.Supplement>().flatMap { it.lines }
@@ -111,6 +128,7 @@ class ReportLayoutPlannerTest {
         assertTrue(full.contains("12:00"))
         assertTrue(full.contains("120/80"))
         assertTrue(full.contains("其他时段测量"))
+        assertTrue(full.contains("含高风险读数"))
         assertTrue(plan.pageCount > 2)
         assertTrue(plan.pages.filterIsInstance<ReportPage.Supplement>().all { it.lines.size <= 30 })
         assertTrue(lines.none { it.text.endsWith("\uD83D") || it.text.startsWith("\uDE42") })
@@ -221,6 +239,45 @@ class ReportLayoutPlannerTest {
         val ordinaryLabels = (ordinary.pages.first() as ReportPage.Summary).dateLabels
         assertTrue(ordinaryLabels.all { !it.vertical && it.xOffset == 0f })
         assertEquals(listOf(0, 5, 10, 15, 20, 25, 29), ordinaryLabels.map { it.dayIndex })
+    }
+
+    @Test fun `自定义线性breakText与默认二分回退产出完全一致的排版`() {
+        var breakCalls = 0
+        val linearMetrics = object : ReportTextMetrics {
+            override fun width(text: String, size: Float, bold: Boolean): Float =
+                text.codePointCount(0, text.length) * size
+
+            override fun breakText(
+                text: String,
+                start: Int,
+                end: Int,
+                maxWidth: Float,
+                size: Float,
+                bold: Boolean
+            ): Int {
+                breakCalls++
+                var cursor = start
+                var acc = 0f
+                while (cursor < end) {
+                    val next = text.offsetByCodePoints(cursor, 1)
+                    if (acc + size > maxWidth) break
+                    acc += size
+                    cursor = next
+                }
+                return cursor - start
+            }
+        }
+        val records = (0 until 60).map { index ->
+            record("n$index", 8, date.minusDays((index % 30).toLong())).copy(
+                note = "测压前静坐五分钟，情绪平稳🙂备注编号$index".repeat(4)
+            )
+        }
+        val bpReport = report(30, records)
+        val defaultPlan = ReportLayoutPlanner.plan(bpReport, spec, metrics)
+        val linearPlan = ReportLayoutPlanner.plan(bpReport, spec, linearMetrics)
+
+        assertEquals(defaultPlan, linearPlan)
+        assertTrue("Expected linear breakText to be invoked", breakCalls > 0)
     }
 
     private fun report(days: Int, records: List<ReportMeasurement>): BpReport = requireNotNull(ReportBuilder.build(

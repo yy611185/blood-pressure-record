@@ -8,13 +8,11 @@ import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import com.example.bloodpressurerecord.domain.report.ReportLayoutPlan
-import java.io.File
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,10 +24,10 @@ import kotlinx.coroutines.withContext
 class ReportPrintAdapter(
     private val plan: ReportLayoutPlan,
     private val renderer: PdfReportRenderer,
-    private val cache: ReportCache
+    private val cache: ReportCache,
+    private val cacheGeneration: Long = cache.generation
 ) : PrintDocumentAdapter() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val cacheGeneration = cache.generation
     private var writeJob: Job? = null
     private val documentName: String = "血压报告_${plan.report.period.startDate.format(DateTimeFormatter.BASIC_ISO_DATE)}-" +
         "${plan.report.period.endDate.format(DateTimeFormatter.BASIC_ISO_DATE)}.pdf"
@@ -92,32 +90,20 @@ class ReportPrintAdapter(
         if (cancelled()) throw CancellationException("Print cancelled")
         val selected = ReportPrintPages.select(pages, plan.pageCount)
         require(selected.isNotEmpty()) { "No report pages selected" }
-        var temporary: File? = null
-        try {
-            val file = cache.create(plan.report.period, cacheGeneration).also { temporary = it }
-            renderer.render(plan, file, selected, cancelled)
-            // A duplicate descriptor prevents closing the framework-owned destination.
-            ParcelFileDescriptor.AutoCloseOutputStream(
-                ParcelFileDescriptor.dup(destination.fileDescriptor)
-            ).use { output ->
-                file.inputStream().use { input ->
-                    val buffer = ByteArray(ReportTheme.PRINT_COPY_BUFFER_BYTES)
-                    while (true) {
-                        if (cancelled()) throw CancellationException("Print cancelled")
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        output.write(buffer, 0, count)
-                    }
-                    if (cancelled()) throw CancellationException("Print cancelled")
-                    output.flush()
-                }
-            }
-            ReportPrintPages.ranges(selected)
-        } finally {
-            withContext(NonCancellable + Dispatchers.IO) {
-                temporary?.let { cache.discard(it) }
-            }
-        }
+        // 直接流式写出到打印目标描述符，避免临时缓存文件落盘与二次拷贝；
+        // 渲染全部页面完成后且未被取消时才写入字节，保持原有取消原子性。
+        renderer.renderToStream(
+            plan = plan,
+            output = {
+                // A duplicate descriptor prevents closing the framework-owned destination.
+                ParcelFileDescriptor.AutoCloseOutputStream(
+                    ParcelFileDescriptor.dup(destination.fileDescriptor)
+                )
+            },
+            pageIndices = selected,
+            isCancelled = cancelled
+        )
+        ReportPrintPages.ranges(selected)
     }
 
     override fun onFinish() {

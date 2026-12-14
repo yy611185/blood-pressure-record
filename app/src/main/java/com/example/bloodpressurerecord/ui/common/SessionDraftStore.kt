@@ -1,9 +1,11 @@
 package com.example.bloodpressurerecord.ui.common
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
+@Immutable
 data class SessionFormDraft(
     val measuredAtText: String,
     val scene: String,
@@ -23,25 +25,71 @@ class SessionDraftStore(
     private val keyPrefix: String,
     private val repository: SessionDraftRepository? = null
 ) {
+    private var lastSaved: SessionFormDraft? = null
+
+    val hasDiskRepositoryRequiringIo: Boolean
+        get() = repository?.requiresBackgroundIo == true
+
+    /** Diff-based save: writes ONLY keys that changed since the previous keystroke. */
     fun save(draft: SessionFormDraft) {
-        savedStateHandle[key("present")] = true
-        savedStateHandle[key("measured_at")] = draft.measuredAtText
-        savedStateHandle[key("scene")] = draft.scene
-        savedStateHandle[key("systolic")] = ArrayList(draft.readings.map { it.systolic })
-        savedStateHandle[key("diastolic")] = ArrayList(draft.readings.map { it.diastolic })
-        savedStateHandle[key("pulse")] = ArrayList(draft.readings.map { it.pulse })
-        savedStateHandle[key("note")] = draft.note
-        savedStateHandle[key("symptoms")] = ArrayList(draft.symptoms.sorted())
-        savedStateHandle[key("time_period")] = draft.timePeriod
-        savedStateHandle[key("symptom_note")] = draft.symptomNote
-        savedStateHandle[key("factor_note")] = draft.factorNote
-        savedStateHandle[key("session_id")] = draft.sessionId
+        val prev = lastSaved
+        if (prev == draft && savedStateHandle.get<Boolean>(key("present")) == true) return
+        if (prev == null || savedStateHandle.get<Boolean>(key("present")) != true) {
+            savedStateHandle[key("present")] = true
+        }
+        if (prev == null || prev.measuredAtText != draft.measuredAtText) {
+            savedStateHandle[key("measured_at")] = draft.measuredAtText
+        }
+        if (prev == null || prev.scene != draft.scene) {
+            savedStateHandle[key("scene")] = draft.scene
+        }
+        if (prev == null || prev.readings != draft.readings) {
+            val prevReadings = prev?.readings
+            if (prevReadings == null || readingsColumnChanged(prevReadings, draft.readings) { it.systolic }) {
+                savedStateHandle[key("systolic")] = ArrayList(draft.readings.map { it.systolic })
+            }
+            if (prevReadings == null || readingsColumnChanged(prevReadings, draft.readings) { it.diastolic }) {
+                savedStateHandle[key("diastolic")] = ArrayList(draft.readings.map { it.diastolic })
+            }
+            if (prevReadings == null || readingsColumnChanged(prevReadings, draft.readings) { it.pulse }) {
+                savedStateHandle[key("pulse")] = ArrayList(draft.readings.map { it.pulse })
+            }
+        }
+        if (prev == null || prev.note != draft.note) {
+            savedStateHandle[key("note")] = draft.note
+        }
+        if (prev == null || prev.symptoms != draft.symptoms) {
+            savedStateHandle[key("symptoms")] = ArrayList(draft.symptoms.sorted())
+        }
+        if (prev == null || prev.timePeriod != draft.timePeriod) {
+            savedStateHandle[key("time_period")] = draft.timePeriod
+        }
+        if (prev == null || prev.symptomNote != draft.symptomNote) {
+            savedStateHandle[key("symptom_note")] = draft.symptomNote
+        }
+        if (prev == null || prev.factorNote != draft.factorNote) {
+            savedStateHandle[key("factor_note")] = draft.factorNote
+        }
+        if (prev == null || prev.sessionId != draft.sessionId) {
+            savedStateHandle[key("session_id")] = draft.sessionId
+        }
+        lastSaved = draft
     }
 
-    fun restore(): SessionFormDraft? {
-        if (savedStateHandle.get<Boolean>(key("present")) != true) {
-            return repository?.load(keyPrefix)?.getOrNull()?.also(::save)
+    private inline fun readingsColumnChanged(
+        prev: List<SessionReadingInputUi>,
+        next: List<SessionReadingInputUi>,
+        selector: (SessionReadingInputUi) -> String
+    ): Boolean {
+        if (prev.size != next.size) return true
+        for (i in prev.indices) {
+            if (selector(prev[i]) != selector(next[i])) return true
         }
+        return false
+    }
+
+    fun restoreFromSavedStateOnly(): SessionFormDraft? {
+        if (savedStateHandle.get<Boolean>(key("present")) != true) return null
         val systolic = savedStateHandle.get<ArrayList<String>>(key("systolic")).orEmpty()
         val diastolic = savedStateHandle.get<ArrayList<String>>(key("diastolic")).orEmpty()
         val pulse = savedStateHandle.get<ArrayList<String>>(key("pulse")).orEmpty()
@@ -62,10 +110,23 @@ class SessionDraftStore(
             symptomNote = savedStateHandle[key("symptom_note")],
             factorNote = savedStateHandle[key("factor_note")],
             sessionId = savedStateHandle[key("session_id")]
-        )
+        ).also { lastSaved = it }
     }
 
-    fun clear() {
+    fun restore(): SessionFormDraft? {
+        restoreFromSavedStateOnly()?.let { return it }
+        return repository?.load(keyPrefix)?.getOrNull()?.also(::save)
+    }
+
+    suspend fun restoreFromDiskAsync(dispatcher: CoroutineDispatcher): SessionFormDraft? {
+        val repo = repository ?: return null
+        val loaded = withContext(dispatcher) { repo.load(keyPrefix).getOrNull() }
+        if (loaded != null) save(loaded)
+        return loaded
+    }
+
+    fun clearSavedStateOnly() {
+        lastSaved = null
         listOf(
             "present",
             "measured_at",
@@ -80,7 +141,16 @@ class SessionDraftStore(
             "factor_note",
             "session_id"
         ).forEach { savedStateHandle.remove<Any>(key(it)) }
+    }
+
+    fun clear() {
+        clearSavedStateOnly()
         repository?.delete(keyPrefix)
+    }
+
+    suspend fun clearDiskAsync(dispatcher: CoroutineDispatcher) {
+        val repo = repository ?: return
+        withContext(dispatcher) { repo.delete(keyPrefix) }
     }
 
     fun persist(draft: SessionFormDraft): Result<Unit> {

@@ -18,8 +18,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,6 +62,13 @@ fun ExpandableSection(
         animationSpec = AppMotion.springGentle(reducedMotion),
         label = "section_expand_progress"
     )
+    // Unmount collapsed content once collapse completes so heavy subtrees (e.g. collapsed Pulse chart)
+    // incur 0 composition, 0 layout, and 0 draw work while hidden. Chart zoom/selection lives in ViewModel.
+    val shouldComposeContent by remember(reducedMotion, expanded) {
+        derivedStateOf {
+            expanded || (!reducedMotion && expandProgressState.value > 0.001f)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -118,31 +127,33 @@ fun ExpandableSection(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clipToBounds()
-                .then(if (expanded) Modifier else Modifier.clearAndSetSemantics { })
-                .layout { measurable, constraints ->
-                    val progress = if (reducedMotion) {
-                        targetProgress
-                    } else {
-                        expandProgressState.value.coerceIn(0f, 1f)
-                    }
-                    val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                    val targetHeight = (placeable.height * progress).roundToInt()
-                    layout(placeable.width, targetHeight) {
-                        // 完全收起时不再放置子节点，彻底隔离触摸与无障碍焦点。
-                        if (targetHeight > 0) {
-                            placeable.placeRelativeWithLayer(0, 0) {
-                                alpha = progress
+        if (shouldComposeContent) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .then(if (expanded) Modifier else Modifier.clearAndSetSemantics { })
+                    .layout { measurable, constraints ->
+                        val progress = if (reducedMotion) {
+                            targetProgress
+                        } else {
+                            expandProgressState.value.coerceIn(0f, 1f)
+                        }
+                        val placeable = measurable.measure(constraints.copy(minHeight = 0))
+                        val targetHeight = (placeable.height * progress).roundToInt()
+                        layout(placeable.width, targetHeight) {
+                            // 完全收起时不再放置子节点，彻底隔离触摸与无障碍焦点。
+                            if (targetHeight > 0) {
+                                placeable.placeRelativeWithLayer(0, 0) {
+                                    alpha = progress
+                                }
                             }
                         }
                     }
-                }
-                .padding(top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            content = content
-        )
+                    .padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = content
+            )
+        }
     }
 }

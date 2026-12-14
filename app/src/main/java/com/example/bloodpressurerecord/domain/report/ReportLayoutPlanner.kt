@@ -7,6 +7,42 @@ import java.time.format.DateTimeFormatter
 
 fun interface ReportTextMetrics {
     fun width(text: String, size: Float, bold: Boolean): Float
+
+    /**
+     * 返回 [text] 从 [start] 起在 [maxWidth] 内可容纳的最大字符数（UTF-16 长度），
+     * 保证停在合法 Unicode 码点边界，不截断代理对。
+     * Android 渲染实现覆写为单次原生 Paint.breakText（O(L)）；JVM 测试走默认二分回退（O(log L)）。
+     */
+    fun breakText(
+        text: String,
+        start: Int,
+        end: Int,
+        maxWidth: Float,
+        size: Float,
+        bold: Boolean
+    ): Int {
+        if (start >= end || maxWidth <= 0f) return 0
+        if (width(text.substring(start, end), size, bold) <= maxWidth) return end - start
+        val boundaries = IntArray(end - start + 1)
+        var count = 0
+        var cursor = start
+        boundaries[count++] = start
+        while (cursor < end) {
+            cursor = text.offsetByCodePoints(cursor, 1)
+            boundaries[count++] = cursor
+        }
+        var lo = 0
+        var hi = count - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (width(text.substring(start, boundaries[mid]), size, bold) <= maxWidth) {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return boundaries[lo] - start
+    }
 }
 
 /** 由渲染主题注入模板尺寸；领域层不依赖 Android 字体或画布。 */
@@ -97,17 +133,18 @@ object ReportLayoutPlanner {
 
         val summaryLines = ArrayList<ReportTextLine>()
         var completedSummaryNotes = 0
-        report.notes.forEach { note ->
+        for (note in report.notes) {
+            val room = spec.summaryNoteLines - summaryLines.size
+            if (room <= 0) break
             val prefix = "${dateFormat.format(note.date)} [${note.reference}] "
             val width = (spec.contentWidth - metrics.width(prefix, spec.bodySize, true)).coerceAtLeast(spec.bodySize)
-            val lines = wrap(note.text, width, spec.bodySize, metrics)
-            val room = spec.summaryNoteLines - summaryLines.size
-            if (room > 0) {
-                lines.take(room).forEachIndexed { index, text ->
-                    summaryLines += ReportTextLine(text, prefix = prefix.takeIf { index == 0 })
-                }
-                if (lines.size <= room) completedSummaryNotes++
+            // One extra line distinguishes an exact fit from a partially shown note.
+            // Full detail and supplement layout remain independent of the summary.
+            val lines = wrap(note.text, width, spec.bodySize, metrics, maxLines = room + 1)
+            for (index in 0 until minOf(room, lines.size)) {
+                summaryLines += ReportTextLine(lines[index], prefix = prefix.takeIf { index == 0 })
             }
+            if (lines.size <= room) completedSummaryNotes++
         }
 
         val supplement = ArrayList<ReportTextLine>()
@@ -119,7 +156,8 @@ object ReportLayoutPlanner {
         fun addMeasurement(record: ReportMeasurement, periodLabel: String = "") {
             val local = Instant.ofEpochMilli(record.measuredAt).atZone(report.period.zoneId)
             val note = notesByMeasurement[record.id]
-            addWrapped("${dateFormat.format(local)} ${timeFormat.format(local)} $periodLabel ${record.systolic}/${record.diastolic} mmHg  脉搏 ${record.pulse?.toString() ?: "—"} 次/分${note?.let { "  备注 [${it.reference}]" } ?: ""}")
+            val riskLabel = if (record.containsHighRiskReading) "  含高风险读数" else ""
+            addWrapped("${dateFormat.format(local)} ${timeFormat.format(local)} $periodLabel ${record.systolic}/${record.diastolic} mmHg  脉搏 ${record.pulse?.toString() ?: "—"} 次/分$riskLabel${note?.let { "  备注 [${it.reference}]" } ?: ""}")
             note?.let { fullNotesNeeded += it.reference }
         }
         if (sevenDay) {
@@ -171,7 +209,8 @@ object ReportLayoutPlanner {
         val pressure = requireNotNull(SessionStatisticsCalculator.pressureAverage(records, { it.systolic }, { it.diastolic }))
         return records.first().copy(
             systolic = pressure.first, diastolic = pressure.second,
-            pulse = SessionStatisticsCalculator.pulseAverage(records) { it.pulse }, note = null
+            pulse = SessionStatisticsCalculator.pulseAverage(records) { it.pulse }, note = null,
+            containsHighRiskReading = records.any { it.containsHighRiskReading }
         )
     }
 
@@ -194,33 +233,90 @@ object ReportLayoutPlanner {
     }
 
     private fun fitSingleLine(text: String, width: Float, size: Float, metrics: ReportTextMetrics): String {
-        if ('\n' !in text && '\r' !in text && metrics.width(text, size, false) <= width) return text
-        val first = text.lineSequence().firstOrNull().orEmpty()
-        var end = 0
+        val firstLineEnd = findFirstLineEnd(text)
+        if (firstLineEnd == text.length && metrics.width(text, size, false) <= width) return text
+        val first = if (firstLineEnd == text.length) text else text.substring(0, firstLineEnd)
+        val ellipsisWidth = metrics.width("…", size, false)
+        val available = (width - ellipsisWidth).coerceAtLeast(0f)
+        var end = metrics.breakText(first, 0, first.length, available, size, false)
+            .coerceIn(0, first.length)
+        // 避免字距调整（kerning）导致省略号拼接后微小偏差：仅做 1–2 个码点修正。
+        while (end > 0 && metrics.width(first.substring(0, end) + "…", size, false) > width) {
+            end = first.offsetByCodePoints(end, -1)
+        }
         while (end < first.length) {
             val next = first.offsetByCodePoints(end, 1)
-            if (metrics.width(first.substring(0, next) + "…", size, false) > width) break
-            end = next
+            if (metrics.width(first.substring(0, next) + "…", size, false) <= width) {
+                end = next
+            } else {
+                break
+            }
         }
         return first.substring(0, end) + "…"
     }
 
-    private fun wrap(
-        text: String, width: Float, size: Float, metrics: ReportTextMetrics, bold: Boolean = false
-    ): List<String> = text.replace("\r\n", "\n").replace('\r', '\n').split('\n').flatMap { paragraph ->
-        if (paragraph.isEmpty()) return@flatMap listOf("")
-        val lines = ArrayList<String>()
-        var start = 0
-        var cursor = 0
-        while (cursor < paragraph.length) {
-            val next = paragraph.offsetByCodePoints(cursor, 1)
-            if (cursor > start && metrics.width(paragraph.substring(start, next), size, bold) > width) {
-                lines += paragraph.substring(start, cursor)
-                start = cursor
-            }
-            cursor = next
+    private fun findFirstLineEnd(text: String): Int {
+        for (i in text.indices) {
+            val ch = text[i]
+            if (ch == '\n' || ch == '\r') return i
         }
-        lines += paragraph.substring(start)
-        lines
+        return text.length
+    }
+
+    private fun wrap(
+        text: String, width: Float, size: Float, metrics: ReportTextMetrics, bold: Boolean = false,
+        maxLines: Int = Int.MAX_VALUE
+    ): List<String> {
+        val lines = ArrayList<String>()
+        var paragraphStart = 0
+        var i = 0
+        val length = text.length
+        while (i <= length && lines.size < maxLines) {
+            val isBreak = i == length || text[i] == '\n' || text[i] == '\r'
+            if (isBreak) {
+                wrapParagraph(text, paragraphStart, i, width, size, metrics, bold, lines, maxLines)
+                if (i < length && text[i] == '\r' && i + 1 < length && text[i + 1] == '\n') {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                paragraphStart = i
+            } else {
+                i += 1
+            }
+        }
+        return lines
+    }
+
+    private fun wrapParagraph(
+        text: String,
+        pStart: Int,
+        pEnd: Int,
+        width: Float,
+        size: Float,
+        metrics: ReportTextMetrics,
+        bold: Boolean,
+        out: MutableList<String>,
+        maxLines: Int
+    ) {
+        if (pStart >= pEnd) {
+            out += ""
+            return
+        }
+        var start = pStart
+        while (start < pEnd && out.size < maxLines) {
+            var taken = metrics.breakText(text, start, pEnd, width, size, bold)
+                .coerceIn(0, pEnd - start)
+            // 确保不落在代理对中间
+            if (taken > 0 && start + taken < pEnd && Character.isLowSurrogate(text[start + taken])) {
+                taken = text.offsetByCodePoints(start + taken, -1) - start
+            }
+            // 极窄列宽下至少推进一个完整码点，保证循环终止
+            if (taken <= 0) {
+                taken = text.offsetByCodePoints(start, 1) - start
+            }
+            out += text.substring(start, start + taken)
+            start += taken
+        }
     }
 }

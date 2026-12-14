@@ -8,9 +8,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -30,6 +31,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.example.bloodpressurerecord.ui.LocalReducedMotion
 import com.example.bloodpressurerecord.ui.common.appMotionColor
 import com.example.bloodpressurerecord.ui.common.focusRing
@@ -56,8 +60,10 @@ fun Buddy(
 
 /**
  * 根目录 bp-common.jsx 的小压几何外形，按 100×94 坐标重绘。
- * 动画值仅在 graphicsLayer 与 Canvas 绘制阶段读取，避免每帧触发组合；
- * 动态开启减少动态效果时立即取消在途动画并同帧归零。
+ * - 动画值仅在 graphicsLayer 与绘制阶段读取，避免每帧触发组合；
+ * - 静态轮廓 Path 在 drawWithCache 按尺寸与表情缓存，眨眼重绘不再重建 Path 几何；
+ * - 仅在页面处于 RESUMED 前台活跃态运行呼吸动效，退后台或离开页面立即停表省电；
+ * - 动态开启减少动态效果时立即取消在途动画并同帧归零。
  */
 @Composable
 internal fun Buddy(
@@ -68,8 +74,10 @@ internal fun Buddy(
     animateIdle: Boolean = true
 ) {
     val reducedMotion = LocalReducedMotion.current
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val isResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val motionEnabled = !reducedMotion
-    val idleMotionEnabled = motionEnabled && animateIdle
+    val idleMotionEnabled = motionEnabled && animateIdle && isResumed
     val density = LocalDensity.current
 
     val bobState: State<Float>?
@@ -140,14 +148,10 @@ internal fun Buddy(
         label = "buddy_mid_color",
         duration = AppMotion.Medium
     )
-
-    val bodyPath = remember { Path() }
-    val leftLeafPath = remember { Path() }
-    val rightLeafPath = remember { Path() }
-    val mouthPath = remember { Path() }
+    val mood = look.mood
 
     val interactionSource = remember { MutableInteractionSource() }
-    Canvas(
+    Spacer(
         modifier
             .then(
                 if (onClick != null) {
@@ -179,71 +183,80 @@ internal fun Buddy(
                     scaleY = tapScaleY.value
                 }
             }
-    ) {
-        val blink = if (idleMotionEnabled) (blinkState?.value ?: 0f) else 0f
-        val sx = size.width / 100f
-        val sy = size.height / 94f
-        fun point(x: Float, y: Float) = Offset(x * sx, y * sy)
-        drawOval(Color(0x332A211C), topLeft = point(20f, 86f), size = Size(60f * sx, 7f * sy))
-        bodyPath.rewind()
-        bodyPath.apply {
-            moveTo(50f * sx, 6f * sy)
-            cubicTo(79f * sx, 0f, 101f * sx, 24f * sy, 99f * sx, 50f * sy)
-            cubicTo(97f * sx, 77f * sy, 78f * sx, 88f * sy, 51f * sx, 88f * sy)
-            cubicTo(22f * sx, 89f * sy, 0f, 75f * sy, 1f * sx, 50f * sy)
-            cubicTo(1f * sx, 25f * sy, 19f * sx, 7f * sy, 50f * sx, 6f * sy)
-            close()
-        }
-        drawPath(bodyPath, bodyColor)
-        drawOval(midColor.copy(alpha = 0.23f), topLeft = point(30f, 68f), size = Size(55f * sx, 15f * sy))
-        drawLine(Color(0xFF5E9A69), point(51f, 9f), point(52f, 0f), 3f * sx)
-        leftLeafPath.rewind()
-        leftLeafPath.apply {
-            moveTo(51f * sx, 5f * sy)
-            quadraticTo(36f * sx, -8f * sy, 36f * sx, 2f * sy)
-            quadraticTo(43f * sx, 7f * sy, 51f * sx, 5f * sy)
-        }
-        rightLeafPath.rewind()
-        rightLeafPath.apply {
-            moveTo(52f * sx, 4f * sy)
-            quadraticTo(67f * sx, -8f * sy, 66f * sx, 2f * sy)
-            quadraticTo(60f * sx, 7f * sy, 52f * sx, 4f * sy)
-        }
-        drawPath(leftLeafPath, Color(0xFF79BF83))
-        drawPath(rightLeafPath, Color(0xFF79BF83))
-        drawOval(Color(0x77E78D89), topLeft = point(15f, 50f), size = Size(16f * sx, 9f * sy))
-        drawOval(Color(0x77E78D89), topLeft = point(69f, 50f), size = Size(16f * sx, 9f * sy))
-        val ink = Color(0xFF2A211C)
-        if (look.mood == "sleepy") {
-            drawLine(ink, point(31f, 43f), point(41f, 43f), 3f * sx)
-            drawLine(ink, point(59f, 43f), point(69f, 43f), 3f * sx)
-        } else {
-            val eyeHeight = 14f * (1f - blink * 0.8f)
-            val eyeTop = 33f + (14f - eyeHeight) / 2f
-            drawOval(ink, topLeft = point(30f, eyeTop), size = Size(10f * sx, eyeHeight * sy))
-            drawOval(ink, topLeft = point(60f, eyeTop), size = Size(10f * sx, eyeHeight * sy))
-            drawCircle(Color.White, 2f * sx, point(34f, 37f))
-            drawCircle(Color.White, 2f * sx, point(64f, 37f))
-        }
-        when (look.mood) {
-            "meh" -> drawLine(ink, point(43f, 60f), point(57f, 60f), 2.5f * sx)
-            "sleepy" -> drawCircle(ink, 5f * sx, point(50f, 61f), style = Stroke(2.5f * sx))
-            "worried" -> {
-                mouthPath.rewind()
-                mouthPath.apply {
-                    moveTo(41f * sx, 67f * sy)
-                    quadraticTo(50f * sx, 53f * sy, 59f * sx, 67f * sy)
+            .drawWithCache {
+                val sx = size.width / 100f
+                val sy = size.height / 94f
+                fun pt(x: Float, y: Float) = Offset(x * sx, y * sy)
+
+                val bodyPath = Path().apply {
+                    moveTo(50f * sx, 6f * sy)
+                    cubicTo(79f * sx, 0f, 101f * sx, 24f * sy, 99f * sx, 50f * sy)
+                    cubicTo(97f * sx, 77f * sy, 78f * sx, 88f * sy, 51f * sx, 88f * sy)
+                    cubicTo(22f * sx, 89f * sy, 0f, 75f * sy, 1f * sx, 50f * sy)
+                    cubicTo(1f * sx, 25f * sy, 19f * sx, 7f * sy, 50f * sx, 6f * sy)
+                    close()
                 }
-                drawPath(mouthPath, ink, style = Stroke(2.8f * sx))
-            }
-            else -> {
-                mouthPath.rewind()
-                mouthPath.apply {
-                    moveTo(39f * sx, 57f * sy)
-                    quadraticTo(50f * sx, if (look.mood == "happy") 75f * sy else 69f * sy, 61f * sx, 57f * sy)
+                val leftLeafPath = Path().apply {
+                    moveTo(51f * sx, 5f * sy)
+                    quadraticTo(36f * sx, -8f * sy, 36f * sx, 2f * sy)
+                    quadraticTo(43f * sx, 7f * sy, 51f * sx, 5f * sy)
                 }
-                drawPath(mouthPath, ink, style = Stroke(2.8f * sx))
+                val rightLeafPath = Path().apply {
+                    moveTo(52f * sx, 4f * sy)
+                    quadraticTo(67f * sx, -8f * sy, 66f * sx, 2f * sy)
+                    quadraticTo(60f * sx, 7f * sy, 52f * sx, 4f * sy)
+                }
+                val mouthPath = when (mood) {
+                    "worried" -> Path().apply {
+                        moveTo(41f * sx, 67f * sy)
+                        quadraticTo(50f * sx, 53f * sy, 59f * sx, 67f * sy)
+                    }
+                    "meh", "sleepy" -> null
+                    else -> Path().apply {
+                        moveTo(39f * sx, 57f * sy)
+                        quadraticTo(50f * sx, if (mood == "happy") 75f * sy else 69f * sy, 61f * sx, 57f * sy)
+                    }
+                }
+                val shadowTopLeft = pt(20f, 86f)
+                val shadowSize = Size(60f * sx, 7f * sy)
+                val bellyTopLeft = pt(30f, 68f)
+                val bellySize = Size(55f * sx, 15f * sy)
+                val stemStart = pt(51f, 9f)
+                val stemEnd = pt(52f, 0f)
+                val leftCheekTopLeft = pt(15f, 50f)
+                val rightCheekTopLeft = pt(69f, 50f)
+                val cheekSize = Size(16f * sx, 9f * sy)
+                val mouthStroke = Stroke(2.8f * sx)
+                val sleepyMouthStroke = Stroke(2.5f * sx)
+                val ink = Color(0xFF2A211C)
+
+                onDrawBehind {
+                    val blink = if (idleMotionEnabled) (blinkState?.value ?: 0f) else 0f
+                    drawOval(Color(0x332A211C), topLeft = shadowTopLeft, size = shadowSize)
+                    drawPath(bodyPath, bodyColor)
+                    drawOval(midColor.copy(alpha = 0.23f), topLeft = bellyTopLeft, size = bellySize)
+                    drawLine(Color(0xFF5E9A69), stemStart, stemEnd, 3f * sx)
+                    drawPath(leftLeafPath, Color(0xFF79BF83))
+                    drawPath(rightLeafPath, Color(0xFF79BF83))
+                    drawOval(Color(0x77E78D89), topLeft = leftCheekTopLeft, size = cheekSize)
+                    drawOval(Color(0x77E78D89), topLeft = rightCheekTopLeft, size = cheekSize)
+                    if (mood == "sleepy") {
+                        drawLine(ink, pt(31f, 43f), pt(41f, 43f), 3f * sx)
+                        drawLine(ink, pt(59f, 43f), pt(69f, 43f), 3f * sx)
+                    } else {
+                        val eyeHeight = 14f * (1f - blink * 0.8f)
+                        val eyeTop = 33f + (14f - eyeHeight) / 2f
+                        drawOval(ink, topLeft = pt(30f, eyeTop), size = Size(10f * sx, eyeHeight * sy))
+                        drawOval(ink, topLeft = pt(60f, eyeTop), size = Size(10f * sx, eyeHeight * sy))
+                        drawCircle(Color.White, 2f * sx, pt(34f, 37f))
+                        drawCircle(Color.White, 2f * sx, pt(64f, 37f))
+                    }
+                    when (mood) {
+                        "meh" -> drawLine(ink, pt(43f, 60f), pt(57f, 60f), 2.5f * sx)
+                        "sleepy" -> drawCircle(ink, 5f * sx, pt(50f, 61f), style = sleepyMouthStroke)
+                        else -> mouthPath?.let { drawPath(it, ink, style = mouthStroke) }
+                    }
+                }
             }
-        }
-    }
+    )
 }

@@ -1,0 +1,134 @@
+{
+  "p3before": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5852,
+    "dex_bytes": 5120552,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1255,
+      1338,
+      1318,
+      1242,
+      1173,
+      1188,
+      1134,
+      1129,
+      1172,
+      1130
+    ],
+    "median_ms": 1180.5,
+    "foreground_kib": 58757,
+    "background_kib": 56298
+  },
+  "p3after": {
+    "apk_bytes": 4976386,
+    "profile_bytes": 12276,
+    "dex_bytes": 5391668,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1127,
+      1059,
+      1087,
+      1073,
+      1053,
+      1063,
+      1081,
+      1090,
+      1079,
+      1079
+    ],
+    "median_ms": 1079.0,
+    "foreground_kib": 52913,
+    "background_kib": 50987
+  },
+  "p3single-reverse": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 9847,
+    "dex_bytes": 5120080,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1254,
+      1155,
+      1201,
+      1194,
+      1191,
+      1183,
+      1186,
+      1111,
+      1093,
+      1115
+    ],
+    "median_ms": 1184.5,
+    "foreground_kib": 56913,
+    "background_kib": 54109
+  },
+  "p3before-reverse": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5852,
+    "dex_bytes": 5120552,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1168,
+      1188,
+      1160,
+      1104,
+      1193,
+      1244,
+      1114,
+      1223,
+      1150,
+      1107
+    ],
+    "median_ms": 1164.0,
+    "foreground_kib": 56045,
+    "background_kib": 55649
+  },
+  "p3before-forward": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 5852,
+    "dex_bytes": 5120552,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1320,
+      1081,
+      1115,
+      1125,
+      1156,
+      1119,
+      1163,
+      1180,
+      1090,
+      1126
+    ],
+    "median_ms": 1125.5,
+    "foreground_kib": 56884,
+    "background_kib": 56477
+  },
+  "p3single-forward": {
+    "apk_bytes": 4828872,
+    "profile_bytes": 9847,
+    "dex_bytes": 5120080,
+    "resources_bytes": 1031252,
+    "device": "Android/sdk_phone_x86_64/generic_x86_64:10/QSR1.210820.001/7663313:userdebug/test-keys",
+    "samples_ms": [
+      1169,
+      1139,
+      1173,
+      1146,
+      1066,
+      1082,
+      1176,
+      1129,
+      1192,
+      1143
+    ],
+    "median_ms": 1144.5,
+    "foreground_kib": 61235,
+    "background_kib": 60562
+  }
+}

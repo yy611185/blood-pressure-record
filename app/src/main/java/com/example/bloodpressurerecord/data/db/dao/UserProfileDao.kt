@@ -7,6 +7,11 @@ import androidx.room.Query
 import com.example.bloodpressurerecord.data.db.entity.UserProfileEntity
 import kotlinx.coroutines.flow.Flow
 
+data class TargetPressureRow(
+    val targetSystolic: Int?,
+    val targetDiastolic: Int?
+)
+
 @Dao
 interface UserProfileDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -17,6 +22,9 @@ interface UserProfileDao {
 
     @Query("SELECT * FROM user_profile WHERE id = 1")
     fun observeProfile(): Flow<UserProfileEntity?>
+
+    @Query("SELECT targetSystolic, targetDiastolic FROM user_profile WHERE id = 1")
+    fun observeTargetPressure(): Flow<TargetPressureRow?>
 
     @Query("DELETE FROM user_profile")
     suspend fun deleteAll()

@@ -1,6 +1,9 @@
 package com.example.bloodpressurerecord.export.report
 
 import android.content.Context
+import com.example.bloodpressurerecord.ui.report.SharedPdfPreviewSession
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
@@ -20,6 +23,39 @@ import org.junit.runner.RunWith
 class PdfReportRendererTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val zone = ZoneId.of("Asia/Taipei")
+
+    @Test fun previewBoundsMemoryReusesPagesAndClosesSafely() = runBlocking {
+        val renderer = PdfReportRenderer("家庭血压记录")
+        val period = period(365)
+        val report = requireNotNull(ReportBuilder.build(fixture(365), period, ReportOptions(), period.endExclusive - 1))
+        val plan = ReportLayoutPlanner.plan(report, ReportTheme.layoutSpec, renderer.textMetrics())
+        val file = File(context.cacheDir, "p2-pages.pdf")
+        file.delete()
+        val session = SharedPdfPreviewSession(file)
+        try {
+            renderer.render(plan, file)
+            val first = requireNotNull(session.renderPage(0, 1200))
+            assertSame(first, session.renderPage(0, 1200))
+            assertEquals(1200, first.width)
+            assertNotNull(session.renderPage(1, 1200))
+            assertNotNull(session.renderPage(2, 1200))
+            assertNull(session.getCached(0, 1200))
+            assertFalse(first.isRecycled)
+            val resized = requireNotNull(session.renderPage(0, 600))
+            assertEquals(600, resized.width)
+            val pending = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                session.renderPage(1, 600)
+            }
+            session.close()
+            pending.await()
+            assertNull(session.getCached(0, 600))
+            assertNull(session.renderPage(0, 600))
+        } finally {
+            session.close()
+            file.delete()
+        }
+        Unit
+    }
 
     @Test fun fixedTemplateFixture_hasExpectedPageCountA4SizeAndVisibleInk() {
         val renderer = PdfReportRenderer("家庭血压记录")

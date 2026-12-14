@@ -330,7 +330,7 @@ private fun WheelColumn(
             },
         contentPadding = PaddingValues(vertical = itemHeight)
     ) {
-        items(itemCount) { index ->
+        items(count = itemCount, key = { it }, contentType = { "wheel_slot" }) { index ->
             val isSelected = index == selectedIndex
             val itemInteraction = remember { MutableInteractionSource() }
             val isPressed by itemInteraction.collectIsPressedAsState()

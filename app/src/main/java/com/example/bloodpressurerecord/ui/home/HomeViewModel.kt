@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.home
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class CompletedSessionSave(
     val sessionId: String,
     val avgSystolic: Int?,
@@ -37,6 +39,7 @@ data class CompletedSessionSave(
     val categoryLabel: String
 )
 
+@Immutable
 data class HomeUiState(
     val measuredAtText: String = DateTimeInputFormatter.nowText(),
     val scene: String = MeasurementPeriod.labelFor(System.currentTimeMillis()),
@@ -83,7 +86,13 @@ class HomeViewModel(
     )
     private val draftStore = SessionDraftStore(savedStateHandle, "add_session", draftRepository)
     private var nextEditorId = 1L
-    private val restoredDraft = draftStore.restore()
+    // Disk-backed draft repositories are restored asynchronously on Dispatchers.IO so opening
+    // AddMeasurementScreen never performs synchronous file I/O on Main thread.
+    private val restoredDraft = if (draftStore.hasDiskRepositoryRequiringIo) {
+        draftStore.restoreFromSavedStateOnly()
+    } else {
+        draftStore.restore()
+    }
     private val restoredSavedId = (savedStateHandle.get<String>("add_session.saved_id") ?: restoredDraft?.sessionId)
         ?.takeIf { it.isNotBlank() }
     private val localState = MutableStateFlow(
@@ -93,6 +102,23 @@ class HomeViewModel(
             completionDeadlineMillis = savedStateHandle["add_session.deadline"]
         )
     )
+
+    init {
+        if (restoredDraft == null && draftStore.hasDiskRepositoryRequiringIo) {
+            viewModelScope.launch {
+                val diskDraft = draftStore.restoreFromDiskAsync(Dispatchers.IO) ?: return@launch
+                if (!localState.value.isDirty && !localState.value.isSaving && !localState.value.saved) {
+                    val savedId = (savedStateHandle.get<String>("add_session.saved_id") ?: diskDraft.sessionId)
+                        ?.takeIf { it.isNotBlank() }
+                    localState.value = diskDraft.toHomeUiState().copy(
+                        savedSessionId = savedId,
+                        saved = (savedStateHandle["add_session.completed"] ?: false) && savedId != null,
+                        completionDeadlineMillis = savedStateHandle["add_session.deadline"]
+                    )
+                }
+            }
+        }
+    }
     private var completedSave: CompletedSessionSave? = restoredSavedId?.takeIf {
         savedStateHandle.get<Boolean>("add_session.completed") == true
     }?.let { id ->
@@ -159,11 +185,20 @@ class HomeViewModel(
     fun closeSavedSession() {
         if (localState.value.isSaving) return
         completedSave = null
-        draftStore.clear()
+        clearDraftNonBlocking()
         listOf("saved_id", "completed", "deadline", "saved_sys", "saved_dia", "saved_cat").forEach {
             savedStateHandle.remove<Any>("add_session.$it")
         }
         localState.value = HomeUiState()
+    }
+
+    private fun clearDraftNonBlocking() {
+        if (draftStore.hasDiskRepositoryRequiringIo) {
+            draftStore.clearSavedStateOnly()
+            viewModelScope.launch { draftStore.clearDiskAsync(Dispatchers.IO) }
+        } else {
+            draftStore.clear()
+        }
     }
 
     fun addNextReadingGroup() = updateReading { state ->
@@ -396,7 +431,7 @@ class HomeViewModel(
                             showAbnormalConfirmDialog = false
                         )
                     }
-                    draftStore.clear()
+                    clearDraftNonBlocking()
                     persistDraft()
                     pendingSaveInput = null
                     pendingSaveContainsHighRisk = false

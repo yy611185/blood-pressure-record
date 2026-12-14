@@ -44,6 +44,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,8 +116,12 @@ fun TrendScreen(
     BindTrendChartController(chartController)
     // 上一条 / 下一条在当前图表的 Session 代表值节点之间移动。
     // 不能按日期 ±1 天推算——有些日期根本没有记录。
+    val chartIndex = uiState.chartIndex
     val displayPoints = uiState.series.points
-    val selectedPoint = displayPoints.firstOrNull { it.id == uiState.selectedPointId }
+    val selectedPoint = remember(chartIndex, uiState.selectedPointId) {
+        val idx = chartIndex.indexOfId(uiState.selectedPointId)
+        if (idx >= 0) chartIndex.points[idx] else null
+    }
 
     LaunchedEffect(uiState.fullscreen) { onFullscreenChanged(uiState.fullscreen) }
     DisposableEffect(Unit) { onDispose { onFullscreenChanged(false) } }
@@ -137,9 +143,13 @@ fun TrendScreen(
     val series = uiState.series
     val hasData = series.points.isNotEmpty()
     val scrollState = rememberScrollState()
-    LaunchedEffect(scrollState.canScrollBackward, hasData, onBack) {
+    val reportScrollPosition by rememberUpdatedState(onScrollBackwardChanged)
+    LaunchedEffect(scrollState, hasData, onBack == null) {
         if (onBack == null) {
-            onScrollBackwardChanged(scrollState.canScrollBackward.takeIf { hasData })
+            snapshotFlow {
+                scrollState.canScrollBackward.takeIf { hasData &&
+                    (scrollState.canScrollBackward || scrollState.canScrollForward) }
+            }.collect { reportScrollPosition(it) }
         }
     }
     Column(
@@ -193,6 +203,7 @@ fun TrendScreen(
                 // AUD-22 / D5-4：取消首张血压主图多余折叠外壳直接常驻，消除上下标题重复；下方次级区块保留折叠
                 TrendCard(
                     series = series,
+                    chartIndex = chartIndex,
                     metric = uiState.metric,
                     selectedPoint = selectedPoint,
                     displayPoints = displayPoints,
@@ -214,6 +225,7 @@ fun TrendScreen(
                 ) {
                     PulseTrendCard(
                         series = series,
+                        chartIndex = chartIndex,
                         selectedPoint = selectedPoint,
                         chartController = chartController,
                         onPointSelected = viewModel::selectPoint
@@ -284,9 +296,14 @@ private fun buildSampleRangeText(series: TrendSeries): String {
     return "记录日期 $range"
 }
 
+private val TrendDateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+private val TrendDateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+private val TrendMonthDayTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
+private val TrendTimeOnlyFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
 private fun formatSampleDate(millis: Long): String =
     Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        .format(TrendDateFormatter)
 
 @Composable
 private fun TrendEmptySection(range: TrendRange, onAddMeasurement: () -> Unit) {
@@ -532,7 +549,7 @@ private fun TrendPeriodOverview(
                     highest?.let { "${it.systolic}/${it.diastolic}" } ?: "—",
                     highest?.let {
                         Instant.ofEpochMilli(it.measuredAt).atZone(ZoneId.systemDefault())
-                            .format(DateTimeFormatter.ofPattern("M月d日 HH:mm"))
+                            .format(TrendMonthDayTimeFormatter)
                     } ?: "",
                     Modifier.weight(1f)
                 )
@@ -542,7 +559,7 @@ private fun TrendPeriodOverview(
                     lowest?.let { "${it.systolic}/${it.diastolic}" } ?: "—",
                     lowest?.let {
                         Instant.ofEpochMilli(it.measuredAt).atZone(ZoneId.systemDefault())
-                            .format(DateTimeFormatter.ofPattern("M月d日 HH:mm"))
+                            .format(TrendMonthDayTimeFormatter)
                     } ?: "",
                     Modifier.weight(1f)
                 )
@@ -607,6 +624,7 @@ private fun trendCategoryLabel(category: BloodPressureCategory): String = when (
 @Composable
 private fun TrendCard(
     series: TrendSeries,
+    chartIndex: TrendChartIndex,
     metric: TrendMetricType,
     selectedPoint: TrendPoint?,
     displayPoints: List<TrendPoint>,
@@ -638,7 +656,8 @@ private fun TrendCard(
                 onResetChart = onReset,
                 onPrevious = onPrevious,
                 onNext = onNext,
-                onLatest = onLatest
+                onLatest = onLatest,
+                chartIndex = chartIndex
             )
             // 指标切换置于图表正上方，复用公共 Compact 白滑块分段器与上方主分段拉开层次。
             val metricOptions = remember {
@@ -667,7 +686,8 @@ private fun TrendCard(
                 targetDiastolic = targetDiastolic,
                 showSystolic = metric != TrendMetricType.DIASTOLIC,
                 showDiastolic = metric != TrendMetricType.SYSTOLIC,
-                emptyTitle = "${series.range.title} 暂无数据"
+                emptyTitle = "${series.range.title} 暂无数据",
+                precomputedIndex = chartIndex
             )
         }
     }
@@ -728,6 +748,13 @@ private fun TrendChartLegendRow(
     targetDiastolic: Int?
 ) {
     val palette = trendChartPalette()
+    val density = LocalDensity.current
+    val refDashEffect = remember(density) {
+        with(density) { PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())) }
+    }
+    val targetDashEffect = remember(density) {
+        with(density) { PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 2.5.dp.toPx())) }
+    }
     val referenceLabel = when {
         showSystolic && showDiastolic -> "诊室参考线 140/90"
         showSystolic -> "诊室参考线 140"
@@ -764,7 +791,7 @@ private fun TrendChartLegendRow(
                     start = Offset(0f, y),
                     end = Offset(size.width, y),
                     strokeWidth = 1.4.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx()))
+                    pathEffect = refDashEffect
                 )
             }
             Text(
@@ -782,7 +809,7 @@ private fun TrendChartLegendRow(
                         start = Offset(0f, y),
                         end = Offset(size.width, y),
                         strokeWidth = 1.6.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 2.5.dp.toPx()))
+                        pathEffect = targetDashEffect
                     )
                 }
                 Text(
@@ -798,6 +825,7 @@ private fun TrendChartLegendRow(
 @Composable
 private fun PulseTrendCard(
     series: TrendSeries,
+    chartIndex: TrendChartIndex,
     selectedPoint: TrendPoint?,
     chartController: TrendChartController,
     onPointSelected: (TrendPoint?) -> Unit
@@ -832,7 +860,8 @@ private fun PulseTrendCard(
                     series = series,
                     selectedPoint = selectedPoint,
                     onPointSelected = onPointSelected,
-                    controller = chartController
+                    controller = chartController,
+                    precomputedIndex = chartIndex
                 )
             }
         }
@@ -858,12 +887,18 @@ internal fun TrendSelectionReadout(
     onResetChart: () -> Unit,
     onPrevious: (() -> Unit)? = null,
     onNext: (() -> Unit)? = null,
-    onLatest: (() -> Unit)? = null
+    onLatest: (() -> Unit)? = null,
+    chartIndex: TrendChartIndex? = null
 ) {
     if (points.isEmpty()) return
-    val currentSelection = points.firstOrNull { it.id == selectedPoint?.id }
+    val resolvedIdx = if (chartIndex != null) {
+        chartIndex.indexOfId(selectedPoint?.id)
+    } else {
+        selectedPoint?.id?.let { id -> points.indexOfFirst { it.id == id } } ?: -1
+    }
+    val currentSelection = if (resolvedIdx >= 0) points[resolvedIdx] else null
     val displayed = currentSelection ?: points.last()
-    val index = points.indexOfFirst { it.id == displayed.id }.takeIf { it >= 0 } ?: points.lastIndex
+    val index = if (resolvedIdx >= 0) resolvedIdx else points.lastIndex
     val readoutDescription = remember(displayed, currentSelection, index, points.size) {
         buildReadoutDescription(displayed, currentSelection != null, index, points.size) +
             if (displayed.containsHighRiskReading) "含高风险读数。" else ""
@@ -966,9 +1001,7 @@ private fun buildReadoutDescription(point: TrendPoint, isSelected: Boolean, inde
 
 internal fun formatTrendPointDate(point: TrendPoint): String =
     Instant.ofEpochMilli(point.timestamp).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern(
-            if (point.aggregation == TrendAggregation.RAW) "yyyy-MM-dd HH:mm" else "yyyy-MM-dd"
-        ))
+        .format(if (point.aggregation == TrendAggregation.RAW) TrendDateTimeFormatter else TrendDateFormatter)
 
 internal fun trendPointPulseText(point: TrendPoint): String {
     val label = if (point.aggregation == TrendAggregation.RAW) "脉搏" else "平均脉搏"
@@ -1041,7 +1074,7 @@ internal fun TrendDayDetailsContent(details: TrendDayDetails, onOpenRecord: (Str
         }
         details.error != null -> Text(details.error, color = MaterialTheme.colorScheme.error)
         else -> LazyColumn(Modifier.heightIn(max = 420.dp)) {
-            items(details.records, key = TrendRecord::id) { record ->
+            items(details.records, key = TrendRecord::id, contentType = { "trend_day_record" }) { record ->
                 TrendDayRecordRow(
                     record, selected = record.id == details.selectedRecordId,
                     onClick = { onOpenRecord(record.id) }
@@ -1131,11 +1164,11 @@ private fun TrendDayRecordRow(record: TrendRecord, selected: Boolean, onClick: (
 
 private fun formatFullDate(measuredAt: Long): String =
     Instant.ofEpochMilli(measuredAt).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        .format(TrendDateFormatter)
 
 private fun formatSessionTime(measuredAt: Long): String {
     return Instant.ofEpochMilli(measuredAt).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("HH:mm"))
+        .format(TrendTimeOnlyFormatter)
 }
 
 private fun String.toChineseCategory(): String =

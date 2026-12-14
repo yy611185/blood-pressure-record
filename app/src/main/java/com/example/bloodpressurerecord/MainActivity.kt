@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
@@ -9,26 +10,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.bloodpressurerecord.data.datastore.AppSettings
 import com.example.bloodpressurerecord.navigation.BloodPressureAppRoot
 import com.example.bloodpressurerecord.reminder.MedicationReminderConfirmationRequest
 import com.example.bloodpressurerecord.reminder.MedicationReminders
 import com.example.bloodpressurerecord.ui.LocalAppFontScale
 import com.example.bloodpressurerecord.ui.theme.BloodPressureRecordTheme
-import com.example.bloodpressurerecord.ui.theme.DarkColors
-import com.example.bloodpressurerecord.ui.theme.WarmBackground
 
 class MainActivity : ComponentActivity() {
     private var pendingDestination by mutableStateOf<String?>(null)
@@ -52,31 +49,35 @@ class MainActivity : ComponentActivity() {
         MedicationReminders.clearConfirmationExtras(intent)
         requestHighestRefreshRate()
         val appContainer = (application as BloodPressureApplication).appContainer
+        // Prefer the container cache. Read the legacy file only on an upgrade without it.
+        val cachedStartupUi = appContainer.startupSettings.value
+            .takeIf { it.isReady }?.settings ?: readStartupUiCache()
         setContent {
             val startupState by appContainer.startupSettings.collectAsStateWithLifecycle()
-            val systemDark = isSystemInDarkTheme()
-            if (!startupState.isReady) {
-                SideEffect { enableImmersiveSystemBars(systemDark) }
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(if (systemDark) DarkColors.background else WarmBackground)
-                )
-                return@setContent
+            val effectiveSettings = remember(startupState, cachedStartupUi) {
+                if (startupState.isReady) {
+                    startupState.settings
+                } else {
+                    cachedStartupUi
+                }
             }
-
-            val appSettings = startupState.settings
-            val currentDensity = LocalDensity.current
-            val appFontScale = if (appSettings.largeTextEnabled) 1.15f else 1f
-            // 与系统大字相乘时做合理上限钳制，避免 2.3x+ 导致极端裁切
-            val effectiveFontScale = (currentDensity.fontScale * appFontScale).coerceAtMost(MAX_EFFECTIVE_FONT_SCALE)
-            val darkTheme = when (appSettings.appearanceMode) {
+            LaunchedEffect(startupState.isReady, startupState.settings) {
+                if (startupState.isReady) {
+                    writeStartupUiCache(startupState.settings)
+                }
+            }
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (effectiveSettings.appearanceMode) {
                 "dark" -> true
                 "light" -> false
                 else -> systemDark
             }
-            SideEffect { enableImmersiveSystemBars(darkTheme) }
+            LaunchedEffect(darkTheme) { enableImmersiveSystemBars(darkTheme) }
 
+            val currentDensity = LocalDensity.current
+            val appFontScale = if (effectiveSettings.largeTextEnabled) 1.15f else 1f
+            // 与系统大字相乘时做合理上限钳制，避免 2.3x+ 导致极端裁切
+            val effectiveFontScale = (currentDensity.fontScale * appFontScale).coerceAtMost(MAX_EFFECTIVE_FONT_SCALE)
             BloodPressureRecordTheme(darkTheme = darkTheme) {
                 CompositionLocalProvider(
                     LocalAppFontScale provides appFontScale,
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
                     )
                 ) {
                     BloodPressureAppRoot(
-                        showTrendChart = appSettings.showTrendChart,
+                        showTrendChart = effectiveSettings.showTrendChart,
                         pendingDestination = pendingDestination,
                         onConsumePendingDestination = { pendingDestination = null },
                         pendingMedicationConfirmation = medicationConfirmations.firstOrNull(),
@@ -170,10 +171,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readStartupUiCache(): AppSettings {
+        val prefs = getSharedPreferences(PREFS_STARTUP_UI_CACHE, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_APPEARANCE_MODE)) return AppSettings()
+        return AppSettings(
+            appearanceMode = prefs.getString(KEY_APPEARANCE_MODE, "system") ?: "system",
+            largeTextEnabled = prefs.getBoolean(KEY_LARGE_TEXT, true),
+            showTrendChart = prefs.getBoolean(KEY_SHOW_TREND, true)
+        )
+    }
+
+    private fun writeStartupUiCache(settings: AppSettings) {
+        val prefs = getSharedPreferences(PREFS_STARTUP_UI_CACHE, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_APPEARANCE_MODE, null) == settings.appearanceMode &&
+            prefs.getBoolean(KEY_LARGE_TEXT, !settings.largeTextEnabled) == settings.largeTextEnabled &&
+            prefs.getBoolean(KEY_SHOW_TREND, !settings.showTrendChart) == settings.showTrendChart
+        ) {
+            return
+        }
+        prefs.edit()
+            .putString(KEY_APPEARANCE_MODE, settings.appearanceMode)
+            .putBoolean(KEY_LARGE_TEXT, settings.largeTextEnabled)
+            .putBoolean(KEY_SHOW_TREND, settings.showTrendChart)
+            .apply()
+    }
+
     companion object {
         const val EXTRA_OPEN_DESTINATION = "open_destination"
         private const val STATE_PENDING_DESTINATION = "state_pending_destination"
         private const val STATE_PENDING_MEDICATIONS = "state_pending_medications"
         private const val MAX_EFFECTIVE_FONT_SCALE = 2.0f
+        private const val PREFS_STARTUP_UI_CACHE = "bp_startup_ui_cache"
+        private const val KEY_APPEARANCE_MODE = "appearance_mode"
+        private const val KEY_LARGE_TEXT = "large_text"
+        private const val KEY_SHOW_TREND = "show_trend"
     }
 }

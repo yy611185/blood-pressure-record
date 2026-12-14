@@ -203,7 +203,10 @@ internal fun NoteSearchScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(AppSpacing.large)
                     ) {
-                        items(content.items, key = { it.id }) { item ->
+                        items(content.items, key = { it.id }, contentType = { "note_search_result" }) { item ->
+                            if (content.hasMore && item.id == content.items.last().id) {
+                                LaunchedEffect(content.items.size) { viewModel.loadMore(content.items.size) }
+                            }
                             NoteSearchResultCard(item) {
                                 focusManager.clearFocus()
                                 keyboard?.hide()

@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.common
 
+import androidx.compose.runtime.Immutable
 import com.example.bloodpressurerecord.data.repository.SessionReadingInput
 import com.example.bloodpressurerecord.domain.calculator.MeasurementInputRules
 import com.example.bloodpressurerecord.domain.calculator.MeasurementDerivation
@@ -8,6 +9,7 @@ import com.example.bloodpressurerecord.domain.calculator.ReadingValidationError
 import com.example.bloodpressurerecord.domain.model.AverageStrategy
 import com.example.bloodpressurerecord.domain.model.ReadingValue
 
+@Immutable
 data class SessionReadingInputUi(
     val systolic: String = "",
     val diastolic: String = "",

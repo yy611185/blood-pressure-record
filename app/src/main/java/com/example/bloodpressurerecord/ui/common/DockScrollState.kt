@@ -58,8 +58,7 @@ class DockScrollState(
     fun onScrollablePositionChanged(canScrollBackward: Boolean?) {
         if (canScrollBackward == null) {
             wasScrolledDown = false
-            distance = 0f
-            direction = 0
+            expand()
         } else if (canScrollBackward) {
             wasScrolledDown = true
         } else if (wasScrolledDown) {

@@ -16,21 +16,26 @@ data class BackupExportPlan(val volumes: List<BackupExportPayload>) {
     }
 
     companion object {
-        fun fromPayload(payload: BackupExportPayload): BackupExportPlan {
-            val rows = payload.measurements.sortedWith(
-                compareBy<BackupMeasurementRow> { it.measuredAt }.thenBy { it.recordId }
-            )
+        internal val rowOrder = compareBy<BackupMeasurementRow> { it.measuredAt }.thenBy { it.recordId }
+
+        fun fromPayload(payload: BackupExportPayload): BackupExportPlan =
+            fromSortedSnapshot(payload.copy(measurements = payload.measurements.sortedWith(rowOrder)))
+
+        internal fun fromSortedSnapshot(payload: BackupExportPayload): BackupExportPlan {
+            val rows = payload.measurements
             val chunks = rows.chunked(BackupImportLimits.MAX_RECORDS)
             val medicationVolumes = splitMedications(payload)
             val volumeCount = maxOf(1, chunks.size, medicationVolumes.size)
             val setId = UUID.randomUUID().toString()
-            val readingsById = payload.readings.groupBy { it.recordId }
+            val readingsById = if (payload.readings is ExportReadings) null
+                else payload.readings.groupBy { it.recordId }
             return BackupExportPlan(List(volumeCount) { index ->
                 val measurements = chunks.getOrNull(index).orEmpty()
                 val medicationVolume = medicationVolumes.getOrNull(index)
                 payload.copy(
                     measurements = measurements,
-                    readings = measurements.flatMap { readingsById[it.recordId].orEmpty() },
+                    readings = if (readingsById == null) ExportReadings(measurements)
+                    else measurements.flatMap { readingsById[it.recordId].orEmpty() },
                     userProfile = if (index == 0) payload.userProfile else emptyList(),
                     medications = medicationVolume?.medications?.values?.toList().orEmpty(),
                     medicationTimes = medicationVolume?.times?.values?.toList().orEmpty(),
@@ -42,9 +47,11 @@ data class BackupExportPlan(val volumes: List<BackupExportPayload>) {
                         BackupMetaItem("backup_volume_count", volumeCount.toString()),
                         BackupMetaItem("backup_total_records", rows.size.toString())
                     ),
-                    instructions = payload.instructions + (
-                        "分卷恢复" to "第 ${index + 1}/$volumeCount 卷；请逐卷导入，含药品的卷需勾选恢复用药数据。用户资料和设置只在第一卷。"
-                    )
+                    instructions = if (volumeCount > 1) {
+                        payload.instructions + (
+                            "分卷恢复" to "第 ${index + 1}/$volumeCount 卷；请逐卷导入，含药品的卷需勾选恢复用药数据。用户资料和设置只在第一卷。"
+                        )
+                    } else payload.instructions
                 )
             })
         }
@@ -87,5 +94,42 @@ data class BackupExportPlan(val volumes: List<BackupExportPayload>) {
             (medications.size == BackupImportLimits.MAX_MEDICATIONS && medication.backupId !in medications) ||
                 (time != null && times.size == BackupImportLimits.MAX_MEDICATION_TIMES && time.backupId !in times) ||
                 (log != null && logs.size == BackupImportLimits.MAX_MEDICATION_LOGS)
+    }
+}
+
+/** Flatten the immutable snapshot on demand instead of retaining a second copy of every reading. */
+internal class ExportReadings(private val rows: List<BackupMeasurementRow>) : AbstractList<BackupReadingRow>() {
+    // Most exports only iterate sequentially. Build offsets only for random access.
+    private val ends by lazy {
+        var total = 0
+        IntArray(rows.size) { index ->
+            total += rows[index].readings.size
+            total
+        }
+    }
+    override val size: Int get() = ends.lastOrNull() ?: 0
+
+    override fun iterator(): Iterator<BackupReadingRow> = iterator {
+        for (row in rows) {
+            for (offset in row.readings.indices) yield(row.readingAt(offset))
+        }
+    }
+
+    private fun BackupMeasurementRow.readingAt(offset: Int): BackupReadingRow {
+        val reading = readings[offset]
+        return BackupReadingRow(recordId, offset + 1, reading.systolic, reading.diastolic, reading.pulse)
+    }
+
+    override fun get(index: Int): BackupReadingRow {
+        if (index !in indices) throw IndexOutOfBoundsException(index.toString())
+        var low = 0
+        var high = rows.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (ends[mid] <= index) low = mid + 1 else high = mid
+        }
+        val row = rows[low]
+        val offset = index - (ends[low] - row.readings.size)
+        return row.readingAt(offset)
     }
 }

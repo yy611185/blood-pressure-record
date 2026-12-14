@@ -3,6 +3,7 @@ package com.example.bloodpressurerecord
 import android.content.Context
 import com.example.bloodpressurerecord.data.datastore.AppSettingsStore
 import com.example.bloodpressurerecord.data.datastore.StartupSettingsState
+import com.example.bloodpressurerecord.data.datastore.StartupUiCache
 import com.example.bloodpressurerecord.data.datastore.appDataStore
 import com.example.bloodpressurerecord.data.datastore.observeStartupSettings
 import com.example.bloodpressurerecord.data.db.AppDatabase
@@ -21,6 +22,7 @@ import com.example.bloodpressurerecord.data.repository.SettingsRepository
 import com.example.bloodpressurerecord.data.repository.TrendRepository
 import com.example.bloodpressurerecord.export.report.PdfReportRenderer
 import com.example.bloodpressurerecord.export.report.ReportCache
+import com.example.bloodpressurerecord.export.report.ReportShare
 import com.example.bloodpressurerecord.reminder.MedicationReminderCoordinator
 import com.example.bloodpressurerecord.ui.common.FileSessionDraftRepository
 import com.example.bloodpressurerecord.ui.common.SessionDraftRepository
@@ -40,11 +42,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 
 interface AppContainer {
     val startupSettings: StateFlow<StartupSettingsState>
         get() = MutableStateFlow(StartupSettingsState(isReady = true))
+    val appSettingsStore: AppSettingsStore?
+        get() = null
     val bpZoneConfigRepository: BpZoneConfigRepository
     val bloodPressureRepository: BloodPressureRepository
     val settingsRepository: SettingsRepository
@@ -68,10 +73,20 @@ class DefaultAppContainer(context: Context) : AppContainer {
     private val appContext = context.applicationContext
     private val containerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val database by lazy { AppDatabase.create(appContext) }
-    private val appSettingsStore by lazy { AppSettingsStore(appContext) }
+    private val startupUiCache by lazy { StartupUiCache(appContext) }
+    override val appSettingsStore by lazy { AppSettingsStore(appContext) }
     override val startupSettings: StateFlow<StartupSettingsState> =
         observeStartupSettings(appSettingsStore.settingsFlow)
-            .stateIn(containerScope, SharingStarted.Eagerly, StartupSettingsState(isReady = false))
+            .onEach { state ->
+                if (state.isReady && !state.usedFallback) {
+                    startupUiCache.update(state.settings)
+                }
+            }
+            .stateIn(
+                containerScope,
+                SharingStarted.Eagerly,
+                startupUiCache.loadOrNull() ?: StartupSettingsState(isReady = false)
+            )
     private val mutableTimeChangeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     override val systemTimeChangeSignal: Flow<Unit> = mutableTimeChangeSignal.asSharedFlow()
 
@@ -83,7 +98,11 @@ class DefaultAppContainer(context: Context) : AppContainer {
     override val updateRepository by lazy { UpdateRepository(updatePreferences) }
     override val updatePromptGate = UpdatePromptGate()
     override val reportRepository: ReportRepository by lazy { DefaultReportRepository(database) }
-    override val reportCache by lazy { ReportCache(File(appContext.cacheDir, "reports")) }
+    override val reportCache by lazy {
+        ReportCache(File(appContext.cacheDir, "reports"), revokePdf = { file ->
+            ReportShare.revokeReadPermission(appContext, file)
+        })
+    }
     override val reportGenerator: ReportGenerator by lazy {
         DefaultReportGenerator(PdfReportRenderer(appContext.getString(R.string.app_name)), reportCache)
     }
@@ -147,6 +166,10 @@ class DefaultAppContainer(context: Context) : AppContainer {
     }
 
     override val trendRepository: TrendRepository by lazy {
-        DefaultTrendRepository(database.measurementSessionDao())
+        DefaultTrendRepository(
+            sessionDao = database.measurementSessionDao(),
+            database = database,
+            userProfileDao = database.userProfileDao()
+        )
     }
 }

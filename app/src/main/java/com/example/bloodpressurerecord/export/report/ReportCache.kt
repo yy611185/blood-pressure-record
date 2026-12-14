@@ -15,11 +15,14 @@ import java.util.UUID
 /** Owns only reports/, never other cache entries. Shared exports remain readable for 24 hours. */
 class ReportCache(
     private val root: File,
+    private val revokePdf: (File) -> Unit = {},
     private val nowMillis: () -> Long = System::currentTimeMillis
 ) {
     @Volatile
     internal var generation = 0L
         private set
+
+    private val activeDirectories = mutableSetOf<File>()
 
     @Synchronized
     fun create(period: ReportPeriod, expectedGeneration: Long = generation): File {
@@ -27,15 +30,20 @@ class ReportCache(
         check(root.mkdirs() || root.isDirectory)
         val directory = File(root, UUID.randomUUID().toString())
         check(directory.mkdir())
+        activeDirectories += directory.canonicalFile
         val formatter = DateTimeFormatter.BASIC_ISO_DATE
         return File(directory, "血压报告_${period.startDate.format(formatter)}-${period.endDate.format(formatter)}.pdf")
     }
 
     /** Clears even recently shared reports. The tree walk never follows symbolic links. */
     @Synchronized
-    fun clearAll(revokePdf: (File) -> Unit) {
+    fun clearAll(revokePdf: (File) -> Unit = this.revokePdf) {
         generation++
-        val cachePath = root.toPath()
+        activeDirectories.clear()
+        deleteTree(root.toPath(), revokePdf)
+    }
+
+    private fun deleteTree(cachePath: Path, revokePdf: (File) -> Unit) {
         if (Files.notExists(cachePath, LinkOption.NOFOLLOW_LINKS)) return
         var revokeFailure: Exception? = null
         Files.walkFileTree(cachePath, object : SimpleFileVisitor<Path>() {
@@ -60,29 +68,45 @@ class ReportCache(
         revokeFailure?.let { throw it }
     }
 
-    fun markShared(file: File) {
+    @Synchronized
+    fun markShared(file: File, launch: () -> Unit = {}) {
         val directory = ownedDirectory(file)
         check(file.isFile)
-        File(directory, SHARED_MARKER).writeText(nowMillis().toString())
+        val marker = File(directory, SHARED_MARKER)
+        val previous = marker.takeIf { it.isFile }?.readText()
+        marker.writeText(nowMillis().toString())
+        try {
+            launch()
+        } catch (error: Exception) {
+            runCatching {
+                if (previous == null) Files.deleteIfExists(marker.toPath()) else marker.writeText(previous)
+            }
+            throw error
+        }
     }
 
+    @Synchronized
     fun discard(file: File) {
         val directory = ownedDirectory(file)
-        if (!File(directory, SHARED_MARKER).exists()) directory.deleteRecursively()
+        activeDirectories.remove(directory)
+        if (!File(directory, SHARED_MARKER).exists()) deleteTree(directory.toPath()) {}
     }
 
+    @Synchronized
     fun cleanup() {
-        if (!root.isDirectory) return
+        if (!Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return
         val current = nowMillis()
-        root.listFiles()?.filter { it.isDirectory }?.forEach { directory ->
-            // Resolve before deletion: a cache symlink must never allow leaving reports/.
-            if (directory.canonicalFile.parentFile != root.canonicalFile) return@forEach
+        root.listFiles()?.forEach { directory ->
+            val path = directory.toPath()
+            if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) ||
+                directory.canonicalFile in activeDirectories
+            ) return@forEach
             val marker = File(directory, SHARED_MARKER)
-            val touchedAt = if (marker.exists()) {
+            val touchedAt = if (Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 marker.readText().toLongOrNull() ?: marker.lastModified()
             } else directory.lastModified()
             if (current >= touchedAt && current - touchedAt >= RETENTION_MILLIS) {
-                directory.deleteRecursively()
+                deleteTree(path, revokePdf)
             }
         }
     }

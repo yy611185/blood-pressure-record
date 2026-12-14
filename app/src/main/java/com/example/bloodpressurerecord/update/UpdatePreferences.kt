@@ -27,6 +27,11 @@ data class UpdateSettings(
     val requiredDismissedUntil: Long? = null
 )
 
+data class UpdateSnapshot(
+    val settings: UpdateSettings,
+    val cachedManifestJson: String?
+)
+
 /** Separate store: update preferences do not enter AppSettings, Room or health backups. */
 class UpdatePreferences internal constructor(private val store: DataStore<Preferences>) {
     constructor(context: Context) : this(context.applicationContext.updateDataStore)
@@ -37,15 +42,19 @@ class UpdatePreferences internal constructor(private val store: DataStore<Prefer
             throw error
         }
     }
-    val settings: Flow<UpdateSettings> = data.map { p ->
-        UpdateSettings(
-            autoCheckEnabled = p[AUTO_CHECK] ?: true,
-            lastSuccessfulCheckAt = p[LAST_SUCCESS],
-            skippedVersionCode = p[SKIPPED],
-            snoozedVersionCode = p[SNOOZED], snoozedUntil = p[SNOOZE_UNTIL],
-            requiredDismissedVersionCode = p[REQUIRED_DISMISSED], requiredDismissedUntil = p[REQUIRED_UNTIL]
+    internal val snapshot: Flow<UpdateSnapshot> = data.map { p ->
+        UpdateSnapshot(
+            settings = UpdateSettings(
+                autoCheckEnabled = p[AUTO_CHECK] ?: true,
+                lastSuccessfulCheckAt = p[LAST_SUCCESS],
+                skippedVersionCode = p[SKIPPED],
+                snoozedVersionCode = p[SNOOZED], snoozedUntil = p[SNOOZE_UNTIL],
+                requiredDismissedVersionCode = p[REQUIRED_DISMISSED], requiredDismissedUntil = p[REQUIRED_UNTIL]
+            ),
+            cachedManifestJson = p[CACHED_MANIFEST]
         )
     }
+    val settings: Flow<UpdateSettings> = snapshot.map { it.settings }
 
     suspend fun setAutoCheckEnabled(enabled: Boolean) = set(AUTO_CHECK, enabled)
     suspend fun skip(versionCode: Long) = set(SKIPPED, versionCode)

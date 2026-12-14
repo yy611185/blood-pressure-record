@@ -9,6 +9,7 @@ import com.example.bloodpressurerecord.data.db.entity.MedicationTimeEntity
 import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 /** 首页/小部件展示用：一条“时间点 × 药品”的打卡行。 */
@@ -92,13 +93,13 @@ class DefaultMedicationRepository(
     override fun observeMedicationsWithTimes(): Flow<List<MedicationWithTimes>> =
         dao.observeMedicationsWithTimes().map { medications ->
             medications.map { it.copy(times = it.times.filter { time -> time.active }) }
-        }
+        }.distinctUntilChanged()
 
     override fun observeSlotsForDay(date: LocalDate): Flow<List<MedicationSlot>> =
         combine(
             dao.observeMedicationsWithTimes(),
             dao.observeLogsForDay(date.toEpochDay())
-        ) { meds, logs -> buildSlots(meds, logs) }
+        ) { meds, logs -> buildSlots(meds, logs) }.distinctUntilChanged()
 
     override suspend fun getSlotsForDay(date: LocalDate): List<MedicationSlot> =
         buildSlots(dao.getMedicationsWithTimes(), dao.getLogsForDay(date.toEpochDay()))
@@ -147,7 +148,7 @@ class DefaultMedicationRepository(
         } else {
             dao.deleteLog(timeId, date.toEpochDay())
         }
-        onDataChanged?.invoke()
+        runCatching { onDataChanged?.invoke() }
     }
 
     override suspend fun markTakenFromReminder(
@@ -171,7 +172,7 @@ class DefaultMedicationRepository(
             null -> MarkMedicationTakenResult.EXPIRED_OR_REMOVED
             -1L -> MarkMedicationTakenResult.ALREADY_TAKEN
             else -> {
-                onDataChanged?.invoke()
+                runCatching { onDataChanged?.invoke() }
                 MarkMedicationTakenResult.RECORDED
             }
         }
@@ -193,7 +194,7 @@ class DefaultMedicationRepository(
             ),
             normalizedTimes
         )
-        onDataChanged?.invoke()
+        runCatching { onDataChanged?.invoke() }
         id
     }
 
@@ -204,26 +205,19 @@ class DefaultMedicationRepository(
         enabled: Boolean,
         times: List<String>
     ): Result<Unit> = runCatching {
-        val existing = dao.getMedication(id) ?: error("药品不存在")
         val normalizedTimes = times.map(String::trim).filter(String::isNotEmpty).distinct().sorted()
         require(normalizedTimes.isNotEmpty()) { "请至少添加一个服药时间" }
-        val deactivatedTimeIds = dao.updateMedicationWithTimes(
-            medication = existing.copy(
-                name = name.trim(),
-                dosage = dosage.trim(),
-                enabled = enabled
-            ),
+        val notifyRemoved = dao.updateMedicationWithTimes(
+            id = id,
+            name = name.trim(),
+            dosage = dosage.trim(),
+            enabled = enabled,
             timeTexts = normalizedTimes
         )
-        val notifyRemoved = if (!enabled) {
-            dao.getTimesForMedication(id).map { it.id }
-        } else {
-            deactivatedTimeIds
-        }
         if (notifyRemoved.isNotEmpty()) {
             runCatching { onTimeIdsRemoved?.invoke(notifyRemoved) }
         }
-        onDataChanged?.invoke()
+        runCatching { onDataChanged?.invoke() }
     }
 
     override suspend fun deleteMedication(id: Long): Result<Unit> =
@@ -234,7 +228,7 @@ class DefaultMedicationRepository(
         if (snapshot.times.isNotEmpty()) {
             runCatching { onTimeIdsRemoved?.invoke(snapshot.times.map { it.id }) }
         }
-        onDataChanged?.invoke()
+        runCatching { onDataChanged?.invoke() }
         DeletedMedicationSnapshot(
             medication = snapshot.medication,
             times = snapshot.times,
@@ -251,6 +245,6 @@ class DefaultMedicationRepository(
             )
         )
         check(restored) { "同编号药品已存在，未覆盖现存数据" }
-        onDataChanged?.invoke()
+        runCatching { onDataChanged?.invoke() }
     }
 }

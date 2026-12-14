@@ -119,6 +119,21 @@ class BackupExportPlanTest {
             listOf(120 to 80, 124 to 82) })
     }
 
+    @Test
+    fun sequentialAndIndexedReadsMatchAcrossEmptyAndVariableGroups() {
+        val source = payload(12)
+        val rows = source.measurements.mapIndexed { i, row ->
+            row.copy(readings = row.readings.take(i % 3))
+        }
+        val expected = source.readings.filter { reading ->
+            reading.orderIndex <= rows.single { it.recordId == reading.recordId }.readings.size
+        }
+        val lazyRows = ExportReadings(rows)
+        assertEquals(expected, lazyRows.iterator().asSequence().toList())
+        assertEquals(expected.reversed(), lazyRows.indices.reversed().map { lazyRows[it] })
+        assertEquals(emptyList<BackupReadingRow>(), ExportReadings(emptyList()))
+    }
+
     private fun payload(count: Int): BackupExportPayload {
         val measurements = (0 until count).map { index ->
             BackupMeasurementRow(

@@ -110,7 +110,10 @@ fun EditSessionScreen(
             else -> onBack()
         }
     }
-    BackHandler(onBack = requestBack)
+    BackHandler(
+        enabled = state.isDirty || state.isSaving || state.saved,
+        onBack = requestBack
+    )
 
     if (showExitDialog && !state.isSaving) {
         UnsavedChangesDialog(

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,10 +29,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Check
@@ -46,7 +48,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +66,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -78,6 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.bloodpressurerecord.R
 import com.example.bloodpressurerecord.data.repository.MedicationSlot
@@ -105,6 +111,10 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+private val DashboardDateFormatter = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)
+private val DashboardMonthDayFormatter = DateTimeFormatter.ofPattern("M月d日")
+private val DashboardTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
 @Composable
 fun DashboardScreen(
     viewModel: DashboardViewModel,
@@ -117,135 +127,171 @@ fun DashboardScreen(
     onScrollBackwardChanged: (Boolean) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    ReportDrawnWhen { !state.loading }
     val reducedMotion = LocalReducedMotion.current
-    val scrollState = rememberScrollState()
-    LaunchedEffect(scrollState.canScrollBackward) {
-        onScrollBackwardChanged(scrollState.canScrollBackward)
+    val listState = rememberLazyListState()
+    val canScrollBackward by remember(listState) {
+        derivedStateOf { listState.canScrollBackward }
+    }
+    LaunchedEffect(canScrollBackward) {
+        onScrollBackwardChanged(canScrollBackward)
     }
     val bottomInset = dockContentBottomPadding()
+    val topInset = statusBarTopPadding(extra = 12.dp)
     Box(Modifier.fillMaxSize().testTag("dashboardScreen")) {
-        Column(
-            Modifier
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .verticalScroll(scrollState)
-                .padding(horizontal = AppDimensions.pageHorizontalPadding)
-                .padding(
-                    top = statusBarTopPadding(extra = 12.dp),
-                    bottom = bottomInset
-                )
+                .background(MaterialTheme.colorScheme.background),
+            contentPadding = PaddingValues(
+                start = AppDimensions.pageHorizontalPadding,
+                end = AppDimensions.pageHorizontalPadding,
+                top = topInset,
+                bottom = bottomInset
+            )
         ) {
-            GreetingHeader(state)
-            Spacer(Modifier.height(18.dp))
-            AnimatedContent(
-                targetState = state,
-                contentKey = { heroState ->
-                    when {
-                        heroState.loading -> 0
-                        heroState.latest == null -> 1
-                        else -> 2
-                    }
-                },
-                transitionSpec = {
-                    if (reducedMotion) {
-                        AppMotion.fadeThrough(reducedMotion = true)
-                    } else {
-                        (fadeIn(AppMotion.floatNormal) togetherWith fadeOut(AppMotion.floatNormal)).using(null)
-                    }
-                },
-                label = "Dashboard hero"
-            ) { heroState ->
-                when {
-                    heroState.loading -> EmptyHero("正在读取最近记录…", null, heroState.showBuddy)
-                    heroState.latest == null -> EmptyHero(
-                        if (heroState.showBuddy) {
-                            "你好呀，我是小压！测完血压记下来，我陪你一起看变化。"
+            item(key = "dashboard:greeting", contentType = "greeting") {
+                Column {
+                    GreetingHeader(state.today, state.userName)
+                    Spacer(Modifier.height(18.dp))
+                }
+            }
+            item(key = "dashboard:hero", contentType = "hero") {
+                AnimatedContent(
+                    targetState = state,
+                    contentKey = { heroState ->
+                        when {
+                            heroState.loading -> 0
+                            heroState.latest == null -> 1
+                            else -> 2
+                        }
+                    },
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            AppMotion.fadeThrough(reducedMotion = true)
                         } else {
-                            "还没有血压记录，测完血压后点下方按钮记下来吧。"
-                        },
-                        onAddMeasurement,
-                        heroState.showBuddy
-                    )
-                    else -> ReadingHero(heroState, onOpenDetail = onOpenSessionDetail)
-                }
-            }
-            SectionHeader("今天的测量", "建议早晚各测一次")
-            MeasurementSlotsSection(
-                morning = state.todayMorning,
-                evening = state.todayEvening,
-                onAdd = onAddMeasurement,
-                onOpenDetail = onOpenSessionDetail
-            )
-            AnimatedVisibility(
-                visible = state.todayOtherSessions.isNotEmpty(),
-                enter = AppMotion.expandVisibilityEnter(reducedMotion),
-                exit = AppMotion.expandVisibilityExit(reducedMotion)
-            ) {
-                val otherCount = state.todayOtherSessions.size
-                val otherInteraction = remember { MutableInteractionSource() }
-                val otherShape = RoundedCornerShape(16.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = AppSpacing.small)
-                        .clickable(
-                            interactionSource = otherInteraction,
-                            indication = null,
-                            onClick = onViewTodayRecords
+                            (fadeIn(AppMotion.floatNormal) togetherWith fadeOut(AppMotion.floatNormal)).using(null)
+                        }
+                    },
+                    label = "Dashboard hero"
+                ) { heroState ->
+                    when {
+                        heroState.loading -> EmptyHero("正在读取最近记录…", null, heroState.showBuddy)
+                        heroState.latest == null -> EmptyHero(
+                            if (heroState.showBuddy) {
+                                "你好呀，我是小压！测完血压记下来，我陪你一起看变化。"
+                            } else {
+                                "还没有血压记录，测完血压后点下方按钮记下来吧。"
+                            },
+                            onAddMeasurement,
+                            heroState.showBuddy
                         )
-                        .pressableScale(otherInteraction, pressedScale = 0.985f)
-                        .clip(otherShape)
-                        .background(MaterialTheme.colorScheme.surface)
-                        .indication(otherInteraction, LocalIndication.current)
-                        .focusRing(otherInteraction, otherShape)
-                        .heightIn(min = 48.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "今天其他时段还测了 $otherCount 次 · 查看详情",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        Icons.Outlined.ChevronRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            val medicationTrailing = if (state.medicationSlots.isEmpty()) {
-                null
-            } else {
-                "${state.medicationSlots.count { it.taken }}/${state.medicationSlots.size} 已打卡"
-            }
-            SectionHeader("今日服药", medicationTrailing)
-            if (state.medicationSlots.isEmpty()) {
-                EmptyMedication(onOpenMedicationSettings)
-            } else {
-                state.medicationSlots.forEach { slot ->
-                    MedicationRow(slot, slot.timeId in state.pendingMedicationTimeIds) {
-                        viewModel.toggleMedicationTaken(slot, !slot.taken)
+                        else -> ReadingHero(heroState, onOpenDetail = onOpenSessionDetail)
                     }
-                    Spacer(Modifier.height(10.dp))
                 }
             }
-            SectionHeader(
-                "这一周",
-                if (state.showTrendChart) "看趋势" else null,
-                if (state.showTrendChart) onOpenTrend else null
-            )
-            WeekCard(state, onOpenDateRecords = onViewDateRecords)
+            item(key = "dashboard:today_header", contentType = "section_header") {
+                SectionHeader("今天的测量", "建议早晚各测一次")
+            }
+            item(key = "dashboard:today_slots", contentType = "today_slots") {
+                Column {
+                    MeasurementSlotsSection(
+                        morning = state.todayMorning,
+                        evening = state.todayEvening,
+                        morningCount = state.todayMorningCount,
+                        eveningCount = state.todayEveningCount,
+                        morningHighRisk = state.todayMorningHighRisk,
+                        eveningHighRisk = state.todayEveningHighRisk,
+                        onAdd = onAddMeasurement,
+                        onOpenDetail = onOpenSessionDetail
+                    )
+                    AnimatedVisibility(
+                        visible = state.todayOtherSessions.isNotEmpty(),
+                        enter = AppMotion.expandVisibilityEnter(reducedMotion),
+                        exit = AppMotion.expandVisibilityExit(reducedMotion)
+                    ) {
+                        val otherCount = state.todayOtherSessions.size
+                        val otherInteraction = remember { MutableInteractionSource() }
+                        val otherShape = RoundedCornerShape(16.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = AppSpacing.small)
+                                .clickable(
+                                    interactionSource = otherInteraction,
+                                    indication = null,
+                                    onClick = onViewTodayRecords
+                                )
+                                .pressableScale(otherInteraction, pressedScale = 0.985f)
+                                .clip(otherShape)
+                                .background(MaterialTheme.colorScheme.surface)
+                                .indication(otherInteraction, LocalIndication.current)
+                                .focusRing(otherInteraction, otherShape)
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "今天其他时段还测了 $otherCount 次 · 查看详情",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                Icons.Outlined.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "dashboard:med_header", contentType = "section_header") {
+                val medicationTrailing = if (state.medicationSlots.isEmpty()) {
+                    null
+                } else {
+                    "${state.medicationSlots.count { it.taken }}/${state.medicationSlots.size} 已打卡"
+                }
+                SectionHeader("今日服药", medicationTrailing)
+            }
+            if (state.medicationSlots.isEmpty()) {
+                item(key = "dashboard:med_empty", contentType = "med_empty") {
+                    EmptyMedication(onOpenMedicationSettings)
+                }
+            } else {
+                items(
+                    items = state.medicationSlots,
+                    key = { "dashboard:med:${it.medicationId}:${it.timeId}" },
+                    contentType = { "med_row" }
+                ) { slot ->
+                    Column {
+                        MedicationRow(slot, slot.timeId in state.pendingMedicationTimeIds) {
+                            viewModel.toggleMedicationTaken(slot, !slot.taken)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+            }
+            item(key = "dashboard:week_header", contentType = "section_header") {
+                SectionHeader(
+                    "这一周",
+                    if (state.showTrendChart) "看趋势" else null,
+                    if (state.showTrendChart) onOpenTrend else null
+                )
+            }
+            item(key = "dashboard:week_card", contentType = "week_card") {
+                WeekCard(state, onOpenDateRecords = onViewDateRecords)
+            }
         }
     }
 }
 
 @Composable
-private fun GreetingHeader(state: DashboardUiState) {
+private fun GreetingHeader(today: LocalDate, userName: String?) {
     val greeting = when (LocalTime.now().hour) {
         in 0..5 -> "夜深了"
         in 6..10 -> "早上好"
@@ -253,19 +299,21 @@ private fun GreetingHeader(state: DashboardUiState) {
         in 14..17 -> "下午好"
         else -> "晚上好"
     }
+    val dateLabel = remember(today) { today.format(DashboardDateFormatter) }
     Text(
-        state.today.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)),
+        dateLabel,
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     Text(
-        "$greeting${state.userName?.let { "，$it" } ?: ""}",
+        "$greeting${userName?.let { "，$it" } ?: ""}",
         style = MaterialTheme.typography.headlineLarge,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
 }
 
+@Immutable
 internal data class GradeLook(val soft: Color, val ink: Color, val mid: Color, val body: Color, val mood: String)
 
 @Composable
@@ -305,7 +353,7 @@ internal fun ReadingHero(
     val risk = latest.containsHighRiskReading
     val time = Instant.ofEpochMilli(latest.measuredAt).atZone(ZoneId.systemDefault())
     val isToday = time.toLocalDate() == state.today
-    val day = if (isToday) "今天" else time.format(DateTimeFormatter.ofPattern("M月d日"))
+    val day = if (isToday) "今天" else time.format(DashboardMonthDayFormatter)
     val guidance = when {
         risk -> "读数达到高风险范围，请先查看下方提示：若有胸痛、呼吸困难等不适请立即就医；无不适请静坐休息后复测。"
         latest.category.equals("LOW", true) -> "读数偏低，起身慢一点；如感头晕、眼前发黑或乏力，请坐卧休息并及时咨询医生。"
@@ -475,7 +523,7 @@ internal fun ReadingHero(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    "最近一次 · $day ${time.format(DateTimeFormatter.ofPattern("HH:mm"))}${detail?.scene?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}",
+                    "最近一次 · $day ${time.format(DashboardTimeFormatter)}${detail?.scene?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = animatedInk,
@@ -675,11 +723,15 @@ private fun HeroPressureSingleRowWithUnit(
         }
         append(dia.toString())
     }
+    val unitWidth = remember(unitStyle, density) {
+        textMeasurer.measure("mmHg", unitStyle, softWrap = false, maxLines = 1).size.width
+    }
+    val fullWidth = remember(sys, dia, style, color, density) {
+        textMeasurer.measure(pressureText(1f), style, softWrap = false, maxLines = 1).size.width
+    }
     BoxWithConstraints(modifier) {
         val gapPx = with(density) { AppSpacing.small.roundToPx() }
-        val unitWidth = textMeasurer.measure("mmHg", unitStyle, softWrap = false, maxLines = 1).size.width
         val availablePressureWidth = (constraints.maxWidth - unitWidth - gapPx).coerceAtLeast(1)
-        val fullWidth = textMeasurer.measure(pressureText(1f), style, softWrap = false, maxLines = 1).size.width
         val scale = (availablePressureWidth.toFloat() / fullWidth.coerceAtLeast(1)).coerceAtMost(1f)
         Row(Modifier.fillMaxWidth()) {
             Text(
@@ -715,8 +767,11 @@ private fun HeroPressureValue(sys: Int, dia: Int, color: Color, modifier: Modifi
         }
         append(dia.toString())
     }
+    val density = LocalDensity.current
+    val fullWidth = remember(sys, dia, style, color, density) {
+        textMeasurer.measure(pressureText(1f), style, softWrap = false, maxLines = 1).size.width
+    }
     BoxWithConstraints(modifier) {
-        val fullWidth = textMeasurer.measure(pressureText(1f), style, softWrap = false, maxLines = 1).size.width
         val scale = (constraints.maxWidth.toFloat() / fullWidth.coerceAtLeast(1)).coerceAtMost(1f)
         Text(
             pressureText(scale),
@@ -780,14 +835,16 @@ private fun EmptyHero(message: String, onAdd: (() -> Unit)?, showBuddy: Boolean)
 
 @Composable
 internal fun SectionHeader(title: String, trailing: String?, onTrailing: (() -> Unit)? = null) {
-    BoxWithConstraints(
+    val contentWidth = (LocalConfiguration.current.screenWidthDp.dp - AppDimensions.pageHorizontalPadding * 2)
+        .coerceAtLeast(160.dp)
+    val fontScale = LocalDensity.current.fontScale
+    val compact = trailing != null && contentWidth < 240.dp * fontScale
+    Box(
         Modifier
             .fillMaxWidth()
             .testTag("section-header-$title")
             .padding(top = 24.dp, bottom = 10.dp, start = 2.dp, end = 2.dp)
     ) {
-        val fontScale = LocalDensity.current.fontScale
-        val compact = trailing != null && maxWidth < 240.dp * fontScale
         if (compact) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -841,20 +898,24 @@ internal fun MeasurementSlotsSection(
     morning: SessionSummary?,
     evening: SessionSummary?,
     onAdd: () -> Unit,
-    onOpenDetail: (String) -> Unit = {}
+    onOpenDetail: (String) -> Unit = {},
+    morningCount: Int = 0,
+    eveningCount: Int = 0,
+    morningHighRisk: Boolean = morning?.containsHighRiskReading == true,
+    eveningHighRisk: Boolean = evening?.containsHighRiskReading == true
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 270.dp * LocalDensity.current.fontScale
-        if (compact) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MeasurementSlot("早上", true, morning, onAdd, onOpenDetail, Modifier.fillMaxWidth())
-                MeasurementSlot("晚上", false, evening, onAdd, onOpenDetail, Modifier.fillMaxWidth())
-            }
-        } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MeasurementSlot("早上", true, morning, onAdd, onOpenDetail, Modifier.weight(1f))
-                MeasurementSlot("晚上", false, evening, onAdd, onOpenDetail, Modifier.weight(1f))
-            }
+    val contentWidth = (LocalConfiguration.current.screenWidthDp.dp - AppDimensions.pageHorizontalPadding * 2)
+        .coerceAtLeast(160.dp)
+    val compact = contentWidth < 270.dp * LocalDensity.current.fontScale
+    if (compact) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            MeasurementSlot("早上", true, morning, onAdd, onOpenDetail, Modifier.fillMaxWidth(), morningCount, morningHighRisk)
+            MeasurementSlot("晚上", false, evening, onAdd, onOpenDetail, Modifier.fillMaxWidth(), eveningCount, eveningHighRisk)
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            MeasurementSlot("早上", true, morning, onAdd, onOpenDetail, Modifier.weight(1f), morningCount, morningHighRisk)
+            MeasurementSlot("晚上", false, evening, onAdd, onOpenDetail, Modifier.weight(1f), eveningCount, eveningHighRisk)
         }
     }
 }
@@ -866,7 +927,9 @@ internal fun MeasurementSlot(
     session: SessionSummary?,
     onAdd: () -> Unit,
     onOpenDetail: (String) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sessionCount: Int = 0,
+    slotHighRisk: Boolean = session?.containsHighRiskReading == true
 ) {
     val colors = MaterialTheme.colorScheme
     val reducedMotion = LocalReducedMotion.current
@@ -917,9 +980,11 @@ internal fun MeasurementSlot(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(if (morning) Icons.Outlined.WbSunny else Icons.Outlined.NightsStay, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-            val time = session?.let {
-                Instant.ofEpochMilli(it.measuredAt).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm"))
-            } ?: "待测"
+            val time = remember(session?.measuredAt) {
+                session?.let {
+                    Instant.ofEpochMilli(it.measuredAt).atZone(ZoneId.systemDefault()).format(DashboardTimeFormatter)
+                } ?: "待测"
+            }
             Text(
                 "$label · $time",
                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = TabularFeatureSettings),
@@ -950,6 +1015,12 @@ internal fun MeasurementSlot(
                         maxLines = 1
                     )
                     GradeChip(CategoryPresentation.label(currentSession.category), gradeLook(currentSession.category), compact = true)
+                    if (sessionCount > 1) {
+                        Text("共 $sessionCount 次 · 最近一次", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (slotHighRisk) {
+                        Text("含高风险读数", style = MaterialTheme.typography.labelSmall, color = colors.error)
+                    }
                 }
             }
         }

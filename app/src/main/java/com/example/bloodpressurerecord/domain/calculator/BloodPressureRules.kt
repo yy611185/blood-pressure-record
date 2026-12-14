@@ -14,6 +14,13 @@ import com.example.bloodpressurerecord.domain.model.ReadingValue
  * 这些结果只用于本应用内的记录提示，不替代医疗诊断。
  */
 object BloodPressureRules {
+    const val MIN_TARGET_SYSTOLIC_READING = 90
+    const val MIN_TARGET_DIASTOLIC_READING = 60
+
+    fun meetsPersonalTarget(systolic: Int, diastolic: Int, targetSystolic: Int, targetDiastolic: Int): Boolean =
+        systolic in MIN_TARGET_SYSTOLIC_READING until targetSystolic &&
+            diastolic in MIN_TARGET_DIASTOLIC_READING until targetDiastolic
+
     /** 急症提示阈值（含边界）：收缩压 ≥180 或舒张压 ≥120。 */
     const val HIGH_RISK_SYSTOLIC_INCLUSIVE = 180
     const val HIGH_RISK_DIASTOLIC_INCLUSIVE = 120

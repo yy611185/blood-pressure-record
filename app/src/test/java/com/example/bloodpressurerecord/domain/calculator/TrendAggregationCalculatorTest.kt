@@ -103,15 +103,17 @@ class TrendAggregationCalculatorTest {
             record("outside", "2026-09-26T23:59", 110, 70),
             record("first", "2026-09-27T00:00", 120, 80),
             record("now", "2026-10-03T12:00", 130, 85),
-            record("future", "2026-10-03T12:01", 140, 90)
+            record("within-tolerance", "2026-10-03T12:02", 140, 90),
+            record("future", "2026-10-03T12:03", 160, 99)
         )
 
         val series = build(records)
 
-        assertEquals(2, series.rawRecordCount)
+        assertEquals(3, series.rawRecordCount)
         assertEquals(rangeStart, series.points.first().intervalStart)
-        assertEquals(now + 1L, series.points.last().intervalEndExclusive)
-        assertEquals(now, series.points.last().timestamp)
+        assertEquals(millis("2026-10-03T12:02") + 1L, series.points.last().intervalEndExclusive)
+        assertEquals(millis("2026-10-03T12:01"), series.points.last().timestamp)
+        assertEquals(listOf("now", "within-tolerance"), series.points.last().sourceRecordIds)
         assertTrue(series.points.all { it.timestamp >= it.intervalStart && it.timestamp < it.intervalEndExclusive })
 
         val all = build(listOf(records[2]), range = TrendRange.ALL)
@@ -159,6 +161,46 @@ class TrendAggregationCalculatorTest {
         assertEquals(TrendAggregation.DAILY, series.points.single().aggregation)
         assertEquals(125, series.points.single().systolic)
         assertEquals(83, series.points.single().diastolic)
+    }
+
+    @Test
+    fun dailyCursorHandlesDstTransitionsUnsortedInputsAndFiftyThousandRecords() {
+        val ny = ZoneId.of("America/New_York")
+        // 跨越 2024-03-10 春令时（23h）和 2024-11-03 秋令时（25h），故意乱序传入。
+        val dstNow = LocalDateTime.of(2024, 11, 5, 12, 0).atZone(ny).toInstant().toEpochMilli()
+        val dstRecords = listOf(
+            TrendRecord("fall-late", LocalDateTime.of(2024, 11, 3, 23, 30).atZone(ny).toInstant().toEpochMilli(), 140, 90, 72, "STAGE1"),
+            TrendRecord("spring-1", LocalDateTime.of(2024, 3, 10, 0, 30).atZone(ny).toInstant().toEpochMilli(), 120, 80, 68, "HIGH_NORMAL"),
+            TrendRecord("fall-early", LocalDateTime.of(2024, 11, 3, 0, 30).atZone(ny).toInstant().toEpochMilli(), 130, 84, 70, "HIGH_NORMAL"),
+            TrendRecord("spring-2", LocalDateTime.of(2024, 3, 10, 23, 30).atZone(ny).toInstant().toEpochMilli(), 124, 82, 72, "HIGH_NORMAL")
+        )
+        val dstSeries = TrendAggregationCalculator.build(
+            dstRecords, TrendRange.DAYS_365, dstNow, ny, TrendAggregation.DAILY_RANGE
+        )
+        assertEquals(listOf("day:2024-03-10", "day:2024-11-03"), dstSeries.points.map { it.id })
+        assertEquals(listOf("spring-1", "spring-2"), dstSeries.points[0].sourceRecordIds)
+        assertEquals(listOf("fall-early", "fall-late"), dstSeries.points[1].sourceRecordIds)
+        assertEquals(122, dstSeries.points[0].systolic)
+        assertEquals(135, dstSeries.points[1].systolic)
+
+        // 50,000 条已排序记录的每日聚合单遍构建验证。
+        val baseStart = LocalDateTime.of(2010, 1, 1, 6, 0).atZone(zone).toInstant().toEpochMilli()
+        val many = ArrayList<TrendRecord>(50_000)
+        for (i in 0 until 50_000) {
+            many += TrendRecord(
+                id = "r$i",
+                measuredAt = baseStart + i * 3L * 3_600_000L,
+                systolic = 110 + (i % 50),
+                diastolic = 70 + (i % 25),
+                pulse = if (i % 4 == 0) null else 65 + (i % 20),
+                category = "NORMAL"
+            )
+        }
+        val manyNow = many.last().measuredAt + 1L
+        val series = TrendAggregationCalculator.build(many, TrendRange.ALL, manyNow, zone, TrendAggregation.DAILY)
+        assertEquals(50_000, series.rawRecordCount)
+        assertEquals(50_000, series.points.sumOf { it.recordCount })
+        assertTrue(series.points.size in 6_200..6_300)
     }
 
     private fun build(

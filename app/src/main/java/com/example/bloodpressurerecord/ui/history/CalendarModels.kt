@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.history
 
+import androidx.compose.runtime.Immutable
 import com.example.bloodpressurerecord.domain.model.BloodPressureCategory
 import java.time.LocalDate
 import java.time.YearMonth
@@ -36,6 +37,7 @@ object HistoryDateRanges {
     }
 }
 
+@Immutable
 data class CalendarDaySummary(
     val date: LocalDate,
     val recordCount: Int,
@@ -47,6 +49,7 @@ data class CalendarDaySummary(
     val category: BloodPressureCategory? = null
 )
 
+@Immutable
 data class CalendarMonthCell(
     val date: LocalDate?,
     val isInDisplayedMonth: Boolean

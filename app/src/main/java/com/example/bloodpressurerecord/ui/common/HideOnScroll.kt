@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.unit.Velocity
+import kotlin.math.abs
 import com.example.bloodpressurerecord.ui.LocalReducedMotion
 import com.example.bloodpressurerecord.ui.theme.AppMotion
 
@@ -28,27 +29,36 @@ class HideOnScrollState(
     /** 当前收起偏移，范围 [-barHeightPx, 0]，0 表示完全展开。 */
     var offsetPx by mutableFloatStateOf(0f)
 
+    private var scrollRevision = 0
+
     val nestedScrollConnection = object : NestedScrollConnection {
-        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-            if (barHeightPx > 0f) {
-                offsetPx = (offsetPx + available.y).coerceIn(-barHeightPx, 0f)
+        override fun onPostScroll(
+            consumed: Offset,
+            available: Offset,
+            source: NestedScrollSource
+        ): Offset {
+            if (barHeightPx > 0f && consumed.y != 0f) {
+                scrollRevision++
+                offsetPx = (offsetPx + consumed.y).coerceIn(-barHeightPx, 0f)
             }
             return Offset.Zero
         }
 
         override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-            settle(initialVelocity = available.y)
+            settle(initialVelocity = consumed.y.takeIf { abs(it) > 400f } ?: 0f)
             return Velocity.Zero
         }
     }
 
     /** 当滚动容器已经回到起点时强制展开，避免标题栏停留在不可见状态。 */
     fun expand() {
+        scrollRevision++
         offsetPx = 0f
     }
 
     private suspend fun settle(initialVelocity: Float) {
-        if (barHeightPx <= 0f) return
+        if (barHeightPx <= 0f || offsetPx == 0f) return
+        val revision = scrollRevision
         val target = when {
             initialVelocity < -400f -> -barHeightPx
             initialVelocity > 400f -> 0f
@@ -66,7 +76,9 @@ class HideOnScrollState(
                     initialVelocity = initialVelocity.coerceIn(-2400f, 2400f),
                     animationSpec = AppMotion.springSnappy(reducedMotion = false)
                 ) { value, _ ->
-                    offsetPx = value.coerceIn(-barHeightPx, 0f)
+                    if (revision == scrollRevision) {
+                        offsetPx = value.coerceIn(-barHeightPx, 0f)
+                    }
                 }
             }
         }

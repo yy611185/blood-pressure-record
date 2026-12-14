@@ -56,7 +56,7 @@ class ReportBuilderTest {
         assertEquals(4, report.days.last().other.size)
         assertEquals(8, report.measurementCount)
         assertEquals(130, report.average.systolic)
-        assertEquals(120, report.days.last().systolicMax)
+        assertEquals(200, report.days.last().systolicMax)
         assertEquals(120, report.days.last().systolicMin)
     }
 

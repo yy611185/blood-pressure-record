@@ -21,63 +21,77 @@ class DefaultReportRepository(private val database: AppDatabase) : ReportReposit
     }
 
     override suspend fun loadSnapshot(period: ReportPeriod, options: ReportOptions): ReportSnapshot {
-        // 只在读取时持有事务，统计、排版和 PDF 绘制均由调用方在事务外完成。
-        return database.withTransaction {
-            val measurements = database.measurementSessionDao()
-                .getSessionsWithReadingsInRange(period.startInclusive, period.endExclusive)
-                .map { row ->
-                    ReportMeasurement(
-                        id = row.session.id,
-                        measuredAt = row.session.measuredAt,
-                        systolic = row.session.avgSystolic,
-                        diastolic = row.session.avgDiastolic,
-                        pulse = row.session.avgPulse,
-                        averageStrategy = AverageStrategy.entries.firstOrNull {
-                            it.name == row.session.averageStrategy
-                        } ?: AverageStrategy.ALL,
-                        note = if (options.includeNotes) fullNote(row.session) else null,
-                        // scene 是旧版自由文本或时段，不能作为家测/诊室依据。
-                        scene = null
-                    )
-                }
-            val profile = if (options.includeIdentity) {
-                database.userProfileDao().getProfile()?.let { ReportUserProfile(it.name, it.age) }
+        // 仅将纯 SQL 读取留在事务中以保证一致快照，JSON 解析与模型映射移出事务，避免长持 SQLite 写锁。
+        val raw = database.withTransaction {
+            val sessionRows = database.measurementSessionDao()
+                .getSessionsInRange(period.startInclusive, period.endExclusive)
+            val profileRow = if (options.includeIdentity) {
+                database.userProfileDao().getProfile()
             } else null
-            val logs = if (options.includeMedications) {
+            val logRows = if (options.includeMedications) {
                 database.medicationDao().getLogsInRange(
                     period.startDate.toEpochDay(), period.endDate.plusDays(1).toEpochDay()
                 )
             } else emptyList()
-            val medicationIdsWithLogs = logs.mapTo(hashSetOf()) { it.medicationId }
-            val medications = if (options.includeMedications) {
+            val medicationRows = if (options.includeMedications) {
                 database.medicationDao().getMedicationsWithTimes()
-                    .filter { row ->
-                        row.medication.id in medicationIdsWithLogs ||
-                            (row.medication.enabled && row.medication.createdAt < period.endExclusive)
-                    }
-                    .map { row ->
-                        ReportMedication(
-                            id = row.medication.id,
-                            name = row.medication.name,
-                            dosage = row.medication.dosage,
-                            enabled = row.medication.enabled,
-                            times = row.times.sortedWith(compareBy({ it.timeText }, { it.id })).map {
-                                ReportMedicationTime(it.id, it.timeText, it.active)
-                            }
-                        )
-                    }
             } else emptyList()
-            val retainedMedicationIds = medications.mapTo(hashSetOf()) { it.id }
-            ReportSnapshot(
-                measurements = measurements,
-                profile = profile,
-                medications = medications,
-                intakes = logs.filter { it.medicationId in retainedMedicationIds }.map {
-                    ReportIntake(it.medicationId, it.timeId, it.epochDay, it.takenAt)
-                }
+            RawReportData(sessionRows, profileRow, logRows, medicationRows)
+        }
+
+        val measurements = raw.sessions.map { row ->
+            ReportMeasurement(
+                id = row.id,
+                measuredAt = row.measuredAt,
+                systolic = row.avgSystolic,
+                diastolic = row.avgDiastolic,
+                pulse = row.avgPulse,
+                averageStrategy = AverageStrategy.entries.firstOrNull {
+                    it.name == row.averageStrategy
+                } ?: AverageStrategy.ALL,
+                note = if (options.includeNotes) fullNote(row) else null,
+                // scene 是旧版自由文本或时段，不能作为家测/诊室依据。
+                scene = null,
+                containsHighRiskReading = row.containsHighRiskReading
             )
         }
+        val profile = raw.profile?.let { ReportUserProfile(it.name, it.age) }
+        val medicationIdsWithLogs = raw.logs.mapTo(hashSetOf()) { it.medicationId }
+        val medications = if (options.includeMedications) {
+            raw.medications
+                .filter { row ->
+                    row.medication.id in medicationIdsWithLogs ||
+                        (row.medication.enabled && row.medication.createdAt < period.endExclusive)
+                }
+                .map { row ->
+                    ReportMedication(
+                        id = row.medication.id,
+                        name = row.medication.name,
+                        dosage = row.medication.dosage,
+                        enabled = row.medication.enabled,
+                        times = row.times.sortedWith(compareBy({ it.timeText }, { it.id })).map {
+                            ReportMedicationTime(it.id, it.timeText, it.active)
+                        }
+                    )
+                }
+        } else emptyList()
+        val retainedMedicationIds = medications.mapTo(hashSetOf()) { it.id }
+        return ReportSnapshot(
+            measurements = measurements,
+            profile = profile,
+            medications = medications,
+            intakes = raw.logs.filter { it.medicationId in retainedMedicationIds }.map {
+                ReportIntake(it.medicationId, it.timeId, it.epochDay, it.takenAt)
+            }
+        )
     }
+
+    private class RawReportData(
+        val sessions: List<MeasurementSessionEntity>,
+        val profile: com.example.bloodpressurerecord.data.db.entity.UserProfileEntity?,
+        val logs: List<com.example.bloodpressurerecord.data.db.entity.MedicationIntakeLogEntity>,
+        val medications: List<com.example.bloodpressurerecord.data.db.dao.MedicationWithTimes>
+    )
 
     /** 保留完整补充情况；历史列表使用的 40 字摘要不能用于医生报告。 */
     private fun fullNote(session: MeasurementSessionEntity): String? {

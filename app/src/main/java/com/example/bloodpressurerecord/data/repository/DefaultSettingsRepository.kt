@@ -17,7 +17,6 @@ import com.example.bloodpressurerecord.data.repository.backup.BackupCrypto
 import com.example.bloodpressurerecord.data.repository.backup.BackupExportPayload
 import com.example.bloodpressurerecord.data.repository.backup.BackupExportPlan
 import com.example.bloodpressurerecord.data.repository.backup.BackupExportService
-import com.example.bloodpressurerecord.data.repository.backup.BackupFileReader
 import com.example.bloodpressurerecord.data.repository.backup.BackupFileWriter
 import com.example.bloodpressurerecord.data.repository.backup.BackupImportLimits
 import com.example.bloodpressurerecord.data.repository.backup.BackupImportOptions
@@ -179,14 +178,18 @@ class DefaultSettingsRepository(
     }
 
     override suspend fun setMedicationReminderEnabled(enabled: Boolean) {
-        val previous = appSettingsStore.settingsFlow.first().medicationReminderEnabled
-        appSettingsStore.setMedicationReminderEnabled(enabled)
-        try {
-            medicationAlarmResync?.invoke()
-        } catch (throwable: Throwable) {
-            appSettingsStore.setMedicationReminderEnabled(previous)
-            runCatching { medicationAlarmResync?.invoke() }
-            throw throwable
+        reminderSettingsMutex.withLock {
+            withContext(NonCancellable) {
+                val previous = appSettingsStore.settingsFlow.first().medicationReminderEnabled
+                appSettingsStore.setMedicationReminderEnabled(enabled)
+                try {
+                    medicationAlarmResync?.invoke()
+                } catch (throwable: Throwable) {
+                    appSettingsStore.setMedicationReminderEnabled(previous)
+                    runCatching { medicationAlarmResync?.invoke() }
+                    throw throwable
+                }
+            }
         }
     }
 
@@ -237,7 +240,9 @@ class DefaultSettingsRepository(
 
     private suspend fun clearDataLocked(onDatabaseCommitted: () -> Unit): Result<ClearAllDataResult> =
         reminderSettingsMutex.withLock {
-            withContext(NonCancellable + Dispatchers.IO) { clearData(onDatabaseCommitted) }
+            calendarSettingsMutex.withLock {
+                withContext(NonCancellable + Dispatchers.IO) { clearData(onDatabaseCommitted) }
+            }
         }
 
     private suspend fun clearData(onDatabaseCommitted: () -> Unit): Result<ClearAllDataResult> {
@@ -255,6 +260,7 @@ class DefaultSettingsRepository(
             database.withTransaction {
                 measurementSessionDao.deleteAllReadings()
                 measurementSessionDao.deleteAllSessions()
+                database.dailyBpSummaryDao().deleteAllSummaries()
                 measurementDao.deleteAll()
                 if (measurementDao.tableExists("blood_pressure_records") > 0) {
                     database.openHelper.writableDatabase.execSQL("DELETE FROM blood_pressure_records")
@@ -283,9 +289,11 @@ class DefaultSettingsRepository(
                 if (cancel != null) cancel(knownMedicationTimeIds)
                 else MedicationReminders.cancelNotifications(context, knownMedicationTimeIds)
             }
-            cancelMeasurementNotifications()
         }.onFailure {
-            warnings += "已发出的提醒通知清理失败"
+            warnings += "已发出的服药通知清理失败"
+        }
+        runCatching { cancelMeasurementNotifications() }.onFailure {
+            warnings += "已发出的血压测量通知清理失败"
         }
 
         var settingsCleared = false
@@ -308,10 +316,11 @@ class DefaultSettingsRepository(
         } catch (_: Throwable) {
             warnings += "设置重置失败"
         }
-        if (settingsCleared) {
-            runCatching { cleanMedicationCalendar?.invoke() }.onFailure {
-                warnings += "旧服药日程待清理"
-            }
+        runCatching {
+            if (!settingsCleared && cleanMedicationCalendar != null) appSettingsStore.setMedicationCalendar(null, false)
+            cleanMedicationCalendar?.invoke()
+        }.onFailure {
+            warnings += "旧服药日程待清理"
         }
         runCatching { clearLegacyBackupImportFiles(context.cacheDir) }.onFailure {
             warnings += "旧备份导入临时文件清理失败"
@@ -321,11 +330,7 @@ class DefaultSettingsRepository(
         }
         try {
             withContext(Dispatchers.IO) {
-                reportCache.clearAll { file ->
-                    context.revokeUriPermission(
-                        ReportShare.reportUri(context, file), Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                }
+                reportCache.clearAll { file -> ReportShare.revokeReadPermission(context, file) }
             }
         } catch (_: Throwable) {
             warnings += "医生报告缓存清理失败"
@@ -359,16 +364,16 @@ class DefaultSettingsRepository(
         passphrase: CharArray?
     ): Result<String> = runCatching {
         withContext(Dispatchers.IO) {
-            val payload = BackupExportService(
-                sessionDao = measurementSessionDao,
-                measurementDao = measurementDao,
-                userProfileDao = userProfileDao,
-                appSettingsStore = appSettingsStore,
-                medicationDao = database.medicationDao()
-            ).buildPayload(
-                appName = "家庭血压记录",
-                appVersion = currentAppVersion()
-            )
+            val version = currentAppVersion()
+            val payload = database.withTransaction {
+                BackupExportService(
+                    sessionDao = measurementSessionDao,
+                    measurementDao = measurementDao,
+                    userProfileDao = userProfileDao,
+                    appSettingsStore = appSettingsStore,
+                    medicationDao = database.medicationDao()
+                ).buildPayload(appName = "家庭血压记录", appVersion = version)
+            }
 
             writeBackupPayload(uri, payload, passphrase)
             appSettingsStore.setLastSuccessfulExportAt(System.currentTimeMillis())
@@ -416,38 +421,51 @@ class DefaultSettingsRepository(
 
     private fun writeBackupPayload(uri: Uri, payload: BackupExportPayload, passphrase: CharArray?) {
         require(payload.measurements.size <= BackupImportLimits.MAX_RECORDS)
-        // 先在内存中生成 xlsx，再按需加密后一次性写出，避免把明文临时落盘。
-        val xlsxBytes = ByteArrayOutputStream().use { buffer ->
+        val sizeLimitMessage = if (passphrase == null) {
+            "生成的 Excel 备份超过 10 MB，无法保存为可恢复的备份。"
+        } else {
+            "加密后的备份卷会超过 10 MB，无法保存为可恢复的备份。"
+        }
+        // 流式写入有界内存缓冲：明文与密文均不落临时盘，加密模式下堆上不保留完整明文副本，
+        // 且超限时在打开目标 Uri 前即终止，避免写出截断文件。
+        val buffer = BoundedExportBuffer(BackupImportLimits.MAX_FILE_BYTES, sizeLimitMessage)
+        try {
             val writer = BackupFileWriter()
-            val template = runCatching {
-                context.assets.open(BackupFileWriter.TEMPLATE_ASSET_NAME)
-            }.getOrNull()
-
-            if (template != null) {
-                template.use { input ->
-                    writer.writeXlsx(payload, buffer, input)
+            if (passphrase != null) {
+                BackupCrypto.encryptStream(buffer, passphrase) { cipherOut ->
+                    writer.writeXlsx(payload, cipherOut)
                 }
             } else {
                 writer.writeXlsx(payload, buffer)
             }
-            buffer.toByteArray()
+            val outputStream = context.contentResolver.openOutputStream(uri, "wt")
+                ?: error("无法写入所选文件，请重新选择保存位置")
+            outputStream.use { stream ->
+                buffer.writeTo(stream)
+                stream.flush()
+            }
+        } finally {
+            buffer.zeroOut()
+        }
+    }
+
+    private class BoundedExportBuffer(
+        private val maxBytes: Int,
+        private val limitExceededMessage: String
+    ) : ByteArrayOutputStream(64 * 1024) {
+        override fun write(b: Int) {
+            require(count + 1 <= maxBytes) { limitExceededMessage }
+            super.write(b)
         }
 
-        BackupFileReader().validateExportArchive(xlsxBytes)
-        val exportBytes = if (passphrase != null) {
-            BackupCrypto.encrypt(xlsxBytes, passphrase)
-        } else {
-            xlsxBytes
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            require(len >= 0 && count <= maxBytes - len) { limitExceededMessage }
+            super.write(b, off, len)
         }
-        require(exportBytes.size <= BackupImportLimits.MAX_FILE_BYTES) {
-            "加密后的备份卷超过 10 MB，无法保存为可恢复的备份。"
-        }
-        val outputStream = context.contentResolver.openOutputStream(uri)
-            ?: error("无法写入所选文件，请重新选择保存位置")
 
-        outputStream.use { stream ->
-            stream.write(exportBytes)
-            stream.flush()
+        fun zeroOut() {
+            buf.fill(0)
+            reset()
         }
     }
 

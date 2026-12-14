@@ -34,6 +34,26 @@ class BackupCryptoTest {
     }
 
     @Test
+    fun encryptStream_matchesV1ContainerAndRoundTripsThroughDecryptAndReader() {
+        val payload = samplePayload()
+        val container = ByteArrayOutputStream().use { out ->
+            BackupCrypto.encryptStream(out, passphrase) { cipherOut ->
+                BackupFileWriter().writeXlsx(payload, cipherOut)
+            }
+            out.toByteArray()
+        }
+
+        assertTrue(BackupCrypto.isEncryptedContainer(container))
+        assertEquals(BackupCrypto.FORMAT_VERSION, container[4].toInt())
+        assertEquals(BackupCrypto.KDF_PBKDF2_HMAC_SHA256, container[5].toInt())
+
+        val document = BackupFileReader().readXlsx(ByteArrayInputStream(container), passphrase)
+        assertEquals(listOf("record-1"), document.measurements.map { it.recordId })
+        assertEquals(7, document.measurements.single().readings.size)
+        assertEquals("3", document.meta["export_format_version"])
+    }
+
+    @Test
     fun encrypt_producesRecognizableContainerWithHeader() {
         val container = BackupCrypto.encrypt("data".toByteArray(), passphrase)
 

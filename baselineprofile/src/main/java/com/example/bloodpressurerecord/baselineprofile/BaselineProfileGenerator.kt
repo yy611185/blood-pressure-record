@@ -9,9 +9,17 @@ class BaselineProfileGenerator {
     val baselineProfileRule = BaselineProfileRule()
 
     @Test
-    fun generate() = baselineProfileRule.collect(
+    fun startup() = baselineProfileRule.collect(
         packageName = TARGET_PACKAGE,
         includeInStartupProfile = true
+    ) {
+        startDashboard()
+    }
+
+    @Test
+    fun navigation() = baselineProfileRule.collect(
+        packageName = TARGET_PACKAGE,
+        includeInStartupProfile = false
     ) {
         startDashboard()
         runCoreJourneys()

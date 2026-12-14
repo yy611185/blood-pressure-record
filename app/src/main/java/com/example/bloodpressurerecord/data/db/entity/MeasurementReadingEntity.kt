@@ -16,7 +16,6 @@ import androidx.room.PrimaryKey
         )
     ],
     indices = [
-        Index(value = ["sessionId"]),
         Index(value = ["sessionId", "orderIndex"], unique = true)
     ]
 )

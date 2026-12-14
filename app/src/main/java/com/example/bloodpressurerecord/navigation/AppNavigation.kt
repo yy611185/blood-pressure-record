@@ -13,6 +13,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,17 +28,20 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -274,8 +278,14 @@ fun BloodPressureAppRoot(
         trendEntry?.let { ViewModelProvider(it, factory)[TrendViewModel::class.java] }
     }
     val trendFullscreen = trendVm?.fullscreen?.collectAsStateWithLifecycle()?.value == true
-    val updateVm: UpdateViewModel = viewModel(factory = factory)
-    val updateState by updateVm.uiState.collectAsStateWithLifecycle()
+    // Defer UpdateViewModel instantiation & update check past Frame 1 so cold start isn't delayed.
+    var updateMounted by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        updateMounted = true
+    }
+    val needUpdateVm = updateMounted || current == AppDestination.SettingsInfo.route
+    val updateVm: UpdateViewModel? = if (needUpdateVm) viewModel(factory = factory) else null
     val dataActionBusy by application.appContainer.updatePromptGate.busy.collectAsStateWithLifecycle()
     val undoManager = application.appContainer.deletionUndoManager
     val currentUndoPrompt by undoManager.currentPrompt.collectAsStateWithLifecycle()
@@ -301,8 +311,10 @@ fun BloodPressureAppRoot(
             onUndoNaturalDismiss = undoManager::onPromptDismissedAsync
         )
     }
-    val updateActions = rememberUpdatePlatformActions(updateVm) { message ->
-        snackbarCoordinator.showSimpleMessage(message)
+    val updateActions = updateVm?.let { vm ->
+        rememberUpdatePlatformActions(vm) { message ->
+            snackbarCoordinator.showSimpleMessage(message)
+        }
     }
 
     fun popIfCurrent(entry: NavBackStackEntry) {
@@ -330,17 +342,17 @@ fun BloodPressureAppRoot(
     }
 
     DisposableEffect(lifecycleOwner, updateVm) {
-        updateVm.onForegroundChanged(updateForeground)
+        updateVm?.onForegroundChanged(updateForeground)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     updateForeground = true
-                    updateVm.onForegroundChanged(true)
+                    updateVm?.onForegroundChanged(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     updateForeground = false
-                    updateVm.setPromptAllowed(false)
-                    updateVm.onForegroundChanged(false)
+                    updateVm?.setPromptAllowed(false)
+                    updateVm?.onForegroundChanged(false)
                 }
                 else -> Unit
             }
@@ -348,11 +360,11 @@ fun BloodPressureAppRoot(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            updateVm.setPromptAllowed(false)
-            updateVm.onForegroundChanged(false)
+            updateVm?.setPromptAllowed(false)
+            updateVm?.onForegroundChanged(false)
         }
     }
-    LaunchedEffect(updatePromptAllowed) { updateVm.setPromptAllowed(updatePromptAllowed) }
+    LaunchedEffect(updateVm, updatePromptAllowed) { updateVm?.setPromptAllowed(updatePromptAllowed) }
 
     // 在顶级页面打开外部录入请求，避免覆盖正在进行的子页面操作。
     LaunchedEffect(pendingDestination, current, trendFullscreen, dataActionBusy) {
@@ -364,7 +376,10 @@ fun BloodPressureAppRoot(
         }
         if (liveRoute != current || liveRoute !in TopLevelRoutes || trendVm?.fullscreen?.value == true ||
             application.appContainer.updatePromptGate.busy.value
-        ) return@LaunchedEffect
+        ) {
+            onConsumePendingDestination()
+            return@LaunchedEffect
+        }
         navController.navigate(destination) {
             launchSingleTop = true
         }
@@ -414,21 +429,14 @@ fun BloodPressureAppRoot(
     var savedTopLevelRoute by rememberSaveable { mutableStateOf(AppDestination.Measure.route) }
     val tabTracker = remember { TopLevelRouteTracker(savedTopLevelRoute) }
     val activeTopLevelRoute = tabTracker.onRouteChanged(current, showTrendChart)
-    if (savedTopLevelRoute != activeTopLevelRoute) {
-        savedTopLevelRoute = activeTopLevelRoute
+    SideEffect {
+        if (savedTopLevelRoute != activeTopLevelRoute) savedTopLevelRoute = activeTopLevelRoute
     }
     val dockScrollState = rememberDockScrollState(activeTopLevelRoute)
     LaunchedEffect(trendFullscreen) {
         if (!trendFullscreen) dockScrollState.expand()
     }
-    val snackbarBottomPadding = if (showBottomBar) {
-        dockContentBottomPadding()
-    } else {
-        maxOf(
-            pageContentBottomPadding(),
-            WindowInsets.ime.asPaddingValues().calculateBottomPadding()
-        )
-    }
+    val snackbarBottomPadding = if (showBottomBar) dockContentBottomPadding() else pageContentBottomPadding()
 
     LaunchedEffect(showTrendChart, current) {
         if (!showTrendChart && current == AppDestination.Trend.route) {
@@ -442,9 +450,20 @@ fun BloodPressureAppRoot(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = {
+            // Scope IME inset reading inside snackbarHost lambda so keyboard animation never recomposes Root/NavHost.
+            val imePaddingValues = WindowInsets.ime.asPaddingValues()
+            val snackbarPadding = remember(showBottomBar, snackbarBottomPadding, imePaddingValues) {
+                object : PaddingValues {
+                    override fun calculateLeftPadding(layoutDirection: LayoutDirection) = 0.dp
+                    override fun calculateTopPadding() = 0.dp
+                    override fun calculateRightPadding(layoutDirection: LayoutDirection) = 0.dp
+                    override fun calculateBottomPadding() = if (showBottomBar) snackbarBottomPadding
+                        else maxOf(snackbarBottomPadding, imePaddingValues.calculateBottomPadding())
+                }
+            }
             SnackbarHost(
                 hostState = rootSnackbarHostState,
-                modifier = Modifier.padding(bottom = snackbarBottomPadding)
+                modifier = Modifier.padding(snackbarPadding)
             )
         },
         // 系统栏 inset 全部交给页面自己处理（见 ui/common/AppInsets.kt）：
@@ -855,7 +874,11 @@ fun BloodPressureAppRoot(
                     }
                 }
                 composable(AppDestination.SettingsProfile.route) { backStack ->
-                    val vm: SettingsViewModel = viewModel(factory = factory)
+                    val settingsOwner = remember(backStack) {
+                        runCatching { navController.getBackStackEntry(AppDestination.Settings.route) }
+                            .getOrElse { backStack }
+                    }
+                    val vm: SettingsViewModel = viewModel(viewModelStoreOwner = settingsOwner, factory = factory)
                     SettingsProfileScreen(
                         viewModel = vm,
                         onBack = { popIfCurrent(backStack) },
@@ -865,14 +888,22 @@ fun BloodPressureAppRoot(
                     )
                 }
                 composable(AppDestination.SettingsReminder.route) { backStack ->
-                    val vm: SettingsViewModel = viewModel(factory = factory)
+                    val settingsOwner = remember(backStack) {
+                        runCatching { navController.getBackStackEntry(AppDestination.Settings.route) }
+                            .getOrElse { backStack }
+                    }
+                    val vm: SettingsViewModel = viewModel(viewModelStoreOwner = settingsOwner, factory = factory)
                     SettingsReminderScreen(
                         viewModel = vm,
                         onBack = { popIfCurrent(backStack) }
                     )
                 }
                 composable(AppDestination.SettingsDataManagement.route) { backStack ->
-                    val vm: SettingsViewModel = viewModel(factory = factory)
+                    val settingsOwner = remember(backStack) {
+                        runCatching { navController.getBackStackEntry(AppDestination.Settings.route) }
+                            .getOrElse { backStack }
+                    }
+                    val vm: SettingsViewModel = viewModel(viewModelStoreOwner = settingsOwner, factory = factory)
                     SettingsDataManagementScreen(
                         viewModel = vm,
                         onBack = { popIfCurrent(backStack) },
@@ -884,14 +915,18 @@ fun BloodPressureAppRoot(
                     ReportScreen(viewModel = vm, onBack = { popIfCurrent(backStack) })
                 }
                 composable(AppDestination.SettingsInfo.route) { backStack ->
+                    val infoUpdateVm = updateVm ?: viewModel(factory = factory)
+                    val infoUpdateActions = updateActions ?: rememberUpdatePlatformActions(infoUpdateVm) { message ->
+                        snackbarCoordinator.showSimpleMessage(message)
+                    }
                     SettingsInfoScreen(
                         onBack = { popIfCurrent(backStack) },
                         onOpenAppGuide = { navigateFromEntry(backStack, AppDestination.SettingsInfoAppGuide.route) },
                         onOpenReleaseNotes = { navigateFromEntry(backStack, AppDestination.SettingsInfoReleaseNotes.route) },
-                        updateViewModel = updateVm,
-                        onDownloadUpdate = updateActions.download,
-                        onOpenReleases = updateActions.openReleases,
-                        onOpenDirectDownload = updateActions.openDirectDownload
+                        updateViewModel = infoUpdateVm,
+                        onDownloadUpdate = infoUpdateActions.download,
+                        onOpenReleases = infoUpdateActions.openReleases,
+                        onOpenDirectDownload = infoUpdateActions.openDirectDownload
                     )
                 }
                 composable(AppDestination.SettingsInfoAppGuide.route) { backStack ->
@@ -943,7 +978,9 @@ fun BloodPressureAppRoot(
         }
     }
 
-    if (pendingMedicationConfirmation != null && !dataActionBusy) {
+    if (pendingMedicationConfirmation != null && !dataActionBusy && !trendFullscreen &&
+        navigatedMedConfirmRequest == pendingMedicationConfirmation
+    ) {
         MedicationReminderConfirmationDialog(
             request = pendingMedicationConfirmation,
             medicationRepository = application.appContainer.medicationRepository,
@@ -961,16 +998,19 @@ fun BloodPressureAppRoot(
         )
     }
 
-    if (updateState.dialogVisible && updatePromptAllowed) {
-        UpdateDialog(
-            state = updateState,
-            currentVersion = BuildConfig.VERSION_NAME,
-            onDownload = updateActions.download,
-            onSnooze = updateVm::snooze,
-            onSkip = updateVm::skip,
-            onDismiss = updateVm::dismissDialog,
-            onOpenReleases = updateActions.openReleases,
-            onOpenDirectDownload = updateActions.openDirectDownload
-        )
+    if (updateVm != null && updateActions != null) {
+        val updateState by updateVm.uiState.collectAsStateWithLifecycle()
+        if (updateState.dialogVisible && updatePromptAllowed) {
+            UpdateDialog(
+                state = updateState,
+                currentVersion = BuildConfig.VERSION_NAME,
+                onDownload = updateActions.download,
+                onSnooze = updateVm::snooze,
+                onSkip = updateVm::skip,
+                onDismiss = updateVm::dismissDialog,
+                onOpenReleases = updateActions.openReleases,
+                onOpenDirectDownload = updateActions.openDirectDownload
+            )
+        }
     }
 }

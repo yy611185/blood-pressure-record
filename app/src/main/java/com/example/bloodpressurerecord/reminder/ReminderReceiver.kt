@@ -22,6 +22,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -37,7 +38,8 @@ class ReminderReceiver : BroadcastReceiver() {
         }
         val type = ReminderType.fromAction(intent.action) ?: return
         val pendingResult = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
             try {
                 val appContext = context.applicationContext
                 val settings = AppSettingsStore(appContext).settingsFlow.first()
@@ -56,6 +58,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 // 广播后台任务不能因异常终止宿主进程。
             } finally {
                 pendingResult.finish()
+                scope.cancel()
             }
         }
     }
@@ -65,7 +68,8 @@ class ReminderReceiver : BroadcastReceiver() {
         if (timeId < 0) return
         val triggerAt = intent.getLongExtra(MedicationReminders.EXTRA_TRIGGER_AT, -1L).takeIf { it >= 0 }
         val pendingResult = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
             try {
                 val appContext = context.applicationContext
                 val application = appContext as? BloodPressureApplication ?: return@launch
@@ -84,6 +88,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 // 忽略异常以避免后台广播杀死进程。
             } finally {
                 pendingResult.finish()
+                scope.cancel()
             }
         }
     }
@@ -99,7 +104,8 @@ class ReminderReceiver : BroadcastReceiver() {
             LocalDate.now(ZoneId.systemDefault()).toEpochDay()
         )
         val pendingResult = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
             try {
                 val appContext = context.applicationContext
                 val application = appContext as? BloodPressureApplication ?: return@launch
@@ -113,6 +119,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 // 数据库或通知异常不得导致进程崩溃。
             } finally {
                 pendingResult.finish()
+                scope.cancel()
             }
         }
     }

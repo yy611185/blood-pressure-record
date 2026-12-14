@@ -129,6 +129,10 @@ fun rememberTouchExplorationEnabled(): Boolean {
     return enabled
 }
 
+private val FormTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val FormDateFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
+private val DashedButtonPathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MeasurementDateTimePicker(
@@ -163,7 +167,7 @@ fun MeasurementDateTimePicker(
                             val date = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
                             val text = date.format(DateTimeFormatter.ISO_LOCAL_DATE) +
                                 " " + localDateTime.toLocalTime()
-                                    .format(DateTimeFormatter.ofPattern("HH:mm"))
+                                    .format(FormTimeFormatter)
                             val next = DateTimeInputFormatter.parse(text, zoneId)
                             if (next == null) {
                                 dateTimeError = "所选本地时间无效，请重新选择。"
@@ -202,7 +206,7 @@ fun MeasurementDateTimePicker(
                 val time = LocalTime.of(hour, minute)
                 val text = localDateTime.toLocalDate()
                     .format(DateTimeFormatter.ISO_LOCAL_DATE) +
-                    " " + time.format(DateTimeFormatter.ofPattern("HH:mm"))
+                    " " + time.format(FormTimeFormatter)
                 val next = DateTimeInputFormatter.parse(text, zoneId)
                 if (next == null) {
                     dateTimeError = "所选本地时间无效，请重新选择。"
@@ -220,7 +224,7 @@ fun MeasurementDateTimePicker(
         val dateButton: @Composable (Modifier) -> Unit = { buttonModifier ->
             DateTimePillButton(
                 icon = Icons.Default.CalendarMonth,
-                text = localDateTime.toLocalDate().format(DateTimeFormatter.ofPattern("yyyy年M月d日")),
+                text = localDateTime.toLocalDate().format(FormDateFormatter),
                 onClick = { if (enabled) showDatePicker = true },
                 enabled = enabled,
                 modifier = buttonModifier
@@ -229,7 +233,7 @@ fun MeasurementDateTimePicker(
         val timeButton: @Composable (Modifier) -> Unit = { buttonModifier ->
             DateTimePillButton(
                 icon = Icons.Default.Schedule,
-                text = localDateTime.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm")),
+                text = localDateTime.toLocalTime().format(FormTimeFormatter),
                 onClick = { if (enabled) showTimePicker = true },
                 enabled = enabled,
                 modifier = buttonModifier
@@ -756,7 +760,7 @@ fun DashedAddGroupButton(
             .drawBehind {
                 val stroke = Stroke(
                     width = 1.5.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))
+                    pathEffect = DashedButtonPathEffect
                 )
                 drawRoundRect(
                     color = dashColor,

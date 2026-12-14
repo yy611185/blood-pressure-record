@@ -26,7 +26,8 @@ class ReportCacheTest {
 
     @Test fun sharedReport_survivesDiscard_andExpiresOnlyAfter24HoursSinceLastShare() {
         var now = 10_000L
-        val cache = ReportCache(temporary.newFolder("reports")) { now }
+        val revoked = mutableListOf<File>()
+        val cache = ReportCache(temporary.newFolder("reports"), revokePdf = { revoked += it }) { now }
         val file = cache.create(period).apply { writeText("pdf") }
         cache.markShared(file)
         cache.discard(file)
@@ -41,6 +42,7 @@ class ReportCacheTest {
         now++
         cache.cleanup()
         assertFalse(file.exists())
+        assertEquals(listOf(file), revoked)
     }
 
     @Test fun stalePartialRemoved_otherCacheDirectoryNeverTouched() {
@@ -52,8 +54,20 @@ class ReportCacheTest {
         file.parentFile!!.setLastModified(now - ReportCache.RETENTION_MILLIS)
         val foreign = temporary.newFile("outside.pdf").apply { writeText("keep") }
         cache.cleanup()
+        assertTrue(file.parentFile!!.exists())
+        ReportCache(root) { now }.cleanup() // A new process no longer holds this preview.
         assertFalse(file.parentFile!!.exists())
         assertTrue(foreign.exists())
+    }
+
+    @Test fun failedShareDoesNotRetainAnUnsharedReport() {
+        val cache = ReportCache(temporary.newFolder("reports"))
+        val file = cache.create(period).apply { writeText("pdf") }
+        assertThrows(IllegalStateException::class.java) {
+            cache.markShared(file) { error("Chooser could not start") }
+        }
+        cache.discard(file)
+        assertFalse(file.exists())
     }
 
     @Test fun foreignPathCannotBeDeletedOrMarkedShared() {

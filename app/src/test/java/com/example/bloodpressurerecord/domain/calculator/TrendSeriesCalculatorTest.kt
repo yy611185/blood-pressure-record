@@ -3,6 +3,7 @@ package com.example.bloodpressurerecord.domain.calculator
 import com.example.bloodpressurerecord.domain.model.TrendAggregation
 import com.example.bloodpressurerecord.domain.model.TrendRange
 import com.example.bloodpressurerecord.domain.model.TrendRecord
+import com.example.bloodpressurerecord.domain.time.MeasurementTimestampValidator
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -16,6 +17,13 @@ class TrendSeriesCalculatorTest {
     private val now = millis("2026-07-23", 12)
 
     @Test
+    fun equalTimestampsUseTheSameIdOrderAsTheChartIndex() {
+        val records = listOf(record("b", now, 150, 95), record("a", now, 120, 80))
+        val sorted = TrendSeriesCalculator.filterAndSort(records, now, now)
+        assertEquals(listOf("a", "b"), sorted.map { it.id })
+    }
+
+    @Test
     fun longRangesRespectNaturalDayBoundariesAcrossLeapYearAndDaylightSaving() {
         val today = LocalDate.of(2024, 3, 10)
         for (testZone in listOf(zone, ZoneId.of("America/New_York"))) {
@@ -27,7 +35,7 @@ class TrendSeriesCalculatorTest {
                     record("boundary", start, 120, 80),
                     record("same-day", start + 3_600_000, 140, 90),
                     record("latest", testNow, 130, 85),
-                    record("future", testNow + 1, 200, 100)
+                    record("future", MeasurementTimestampValidator.latestAllowed(testNow) + 1L, 200, 100)
                 )
                 for (aggregation in listOf(TrendAggregation.RAW, TrendAggregation.DAILY)) {
                     val series = TrendAggregationCalculator.build(records, range, testNow, testZone, aggregation)

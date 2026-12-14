@@ -187,6 +187,7 @@ class ReportScreenTest {
         waitForCurrentPreview()
         composeRule.onNodeWithContentDescription("包含备注").assertIsOff()
         composeRule.onNodeWithContentDescription("包含药品").assertIsOff()
+        scrollTo("备注：已隐藏")
         composeRule.onNodeWithText("备注：已隐藏").assertIsDisplayed()
         composeRule.onNodeWithText("药品：已隐藏").assertIsDisplayed()
         composeRule.runOnIdle {
@@ -203,10 +204,12 @@ class ReportScreenTest {
     @Test fun failedPdfPreviewKeepsEveryOutputDisabled() {
         render(invalidPdf = true)
         beginPreview()
+        scrollTo("第 1 页")
         composeRule.waitUntil(15_000) {
-            composeRule.onAllNodes(hasText("此页预览失败，请重新生成。"))
+            composeRule.onAllNodes(hasText("此页预览失败。"))
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onAllNodes(hasText("重试本页"))[0].assertIsEnabled()
         OutputLabels.forEach { label ->
             composeRule.onNodeWithText(label).assertIsNotEnabled()
         }
@@ -219,7 +222,7 @@ class ReportScreenTest {
         val nativeGenerator = DefaultReportGenerator(renderer, cache)
         val invalidGenerator = InvalidPdfGenerator()
         val generator = object : ReportGenerator {
-            override suspend fun generate(report: BpReport): ReportArtifact =
+            override suspend fun generate(report: BpReport, expectedGeneration: Long): ReportArtifact =
                 if (generateInvalidPdf) invalidGenerator.generate(report) else nativeGenerator.generate(report)
             override fun discard(artifact: ReportArtifact) = cache.discard(artifact.file)
             override fun cleanup() = cache.cleanup()
@@ -256,8 +259,9 @@ class ReportScreenTest {
         }
         scrollTo("第 1 页")
         composeRule.waitUntil(15_000) {
-            composeRule.onAllNodes(hasText("此页预览失败，请重新生成。")).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodes(hasText("此页预览失败。")).fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onAllNodes(hasText("重试本页"))[0].assertIsEnabled()
         OutputLabels.forEach { label ->
             composeRule.onNodeWithText(label).assertIsNotEnabled()
         }
@@ -359,6 +363,8 @@ class ReportScreenTest {
             composeRule.onNodeWithText(label).performScrollTo()
         } else {
             composeRule.onNode(hasScrollAction()).performScrollToNode(hasText(label))
+            // A large header can extend below the viewport even when its LazyColumn item is visible.
+            composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed()
         }
     }
 
@@ -391,7 +397,7 @@ class ReportScreenTest {
     }
 
     private inner class InvalidPdfGenerator : ReportGenerator {
-        override suspend fun generate(report: BpReport): ReportArtifact {
+        override suspend fun generate(report: BpReport, expectedGeneration: Long): ReportArtifact {
             val file = cache.create(report.period)
             file.writeText("invalid-pdf fixture")
             return ReportArtifact(file, ReportLayoutPlanner.plan(report, ReportTheme.layoutSpec, renderer.textMetrics()))

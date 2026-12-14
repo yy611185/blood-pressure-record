@@ -1,5 +1,6 @@
 package com.example.bloodpressurerecord.ui.history
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class HistoryDetailUiState(
     val session: SessionRecord? = null,
     val measuredAtText: String = "",
@@ -107,10 +109,12 @@ class HistoryDetailViewModel(
     private fun formatMeasuredAt(session: SessionRecord): String {
         return Instant.ofEpochMilli(session.measuredAt)
             .atZone(ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm"))
+            .format(DetailDateTimeFormatter)
     }
 
     companion object {
+        private val DetailDateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm")
+
         fun provideFactory(
             sessionId: String,
             repository: BloodPressureRepository,

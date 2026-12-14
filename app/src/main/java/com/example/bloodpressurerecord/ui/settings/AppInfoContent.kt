@@ -9,7 +9,7 @@ object AppInfoContent {
         InfoSection(
             title = "一、快速上手与日常记录",
             items = listOf(
-                "多组测量自动平均：新增记录时至少填写两组高压（收缩压）和低压（舒张压），脉搏可选填。应用会自动计算本次平均值并识别所属时段（早间、日间、晚间、夜间）。",
+                "多组测量自动平均：新增记录时至少填写两组高压（收缩压）和低压（舒张压），脉搏可选填。应用会自动计算本次平均值并识别所属时段（凌晨、清晨、上午、下午、晚上）。",
                 "快捷标签与备注：输入读数后即可直接保存；如需补充头晕、熬夜、运动或情绪波动等情况，可展开补充区点选快捷标签或自由输入备注。",
                 "提醒与服药打卡：在「我的 → 提醒与服药」可开启早晚测压提醒、管理常用药品并设置服药时间。首页支持一键打卡；为保护锁屏与通知隐私，系统服药通知不直接显示药名，点按通知可在应用内核对具体药品后确认打卡（打卡仅作为个人记录，不代表医疗证实）。",
                 "首页周卡与桌面小部件：首页周卡展示本周（周一至周日）每日高压与低压变化及连续记录天数；你也可以在手机桌面添加「血压概览」小部件，快速查看最近血压并一键记血压。"
@@ -411,10 +411,15 @@ object AppReleaseNotes {
         val version = versionName.removeSuffix("-debug")
         val released = notes.firstOrNull { it.version == version }
         if (released != null) return notes.dropWhile { it.version != version }
-        val text = loadNotes("release-notes/v$version.md") ?: return notes
-        val bullets = text.lineSequence().filter { it.startsWith("- ") }.map { it.removePrefix("- ") }.toList()
-        val summary = text.lineSequence().firstOrNull { it.startsWith("# ") }?.removePrefix("# ")
-        if (summary.isNullOrBlank() || bullets.isEmpty()) return notes
-        return listOf(ReleaseNote(version, summary, bullets)) + notes
+        val assetVersions = listOf("2.3.15", "2.3.14", "2.3.13")
+        val versions = if (version in assetVersions) assetVersions.dropWhile { it != version }
+            else listOf(version)
+        return versions.mapNotNull { assetVersion ->
+            val text = loadNotes("release-notes/v$assetVersion.md") ?: return@mapNotNull null
+            val bullets = text.lineSequence().filter { it.startsWith("- ") }.map { it.removePrefix("- ") }.toList()
+            val summary = text.lineSequence().firstOrNull { it.startsWith("# ") }?.removePrefix("# ")
+            if (summary.isNullOrBlank() || bullets.isEmpty()) null
+            else ReleaseNote(assetVersion, summary, bullets)
+        } + notes
     }
 }

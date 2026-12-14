@@ -5,10 +5,11 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import com.example.bloodpressurerecord.data.repository.UndoFeedback
 import com.example.bloodpressurerecord.data.repository.UndoPrompt
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -76,6 +77,7 @@ internal class RootSnackbarCoordinator(
     private var deferredNormal: NormalSnackbarRequest? = null
 
     private var activeJob: Job? = null
+    private var activePresentation: Any? = null
     private var activeUndoTokenId: Long? = null
     private var activeUndoMessage: String? = null
     private var activeNormalRequest: NormalSnackbarRequest? = null
@@ -113,6 +115,10 @@ internal class RootSnackbarCoordinator(
     }
 
     fun showNormal(request: NormalSnackbarRequest): NormalSnackbarHandle {
+        if (!scope.isActive) {
+            request.onFinished?.invoke()
+            return NormalSnackbarHandle {}
+        }
         deferredNormal?.onFinished?.invoke()
         deferredNormal = request
         // 严禁在存在删除撤销（P0）或恢复反馈（P1）展示期间打断当前提示条
@@ -142,16 +148,45 @@ internal class RootSnackbarCoordinator(
 
     private fun cancelActiveJob() {
         val job = activeJob
+        clearActivePresentation()
+        job?.cancel()
+    }
+
+    private fun clearActivePresentation() {
+        activePresentation = null
         activeJob = null
         activeUndoTokenId = null
         activeUndoMessage = null
         activeNormalRequest = null
         activeIsUndoFeedback = false
-        job?.cancel()
+    }
+
+    private fun finishPresentation(presentation: Any): Boolean {
+        if (activePresentation !== presentation) return false
+        clearActivePresentation()
+        return true
+    }
+
+    private fun launchPresentation(block: suspend CoroutineScope.(Any) -> Unit) {
+        val presentation = Any()
+        activePresentation = presentation
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                ensureActive()
+                block(presentation)
+            } finally {
+                finishPresentation(presentation)
+            }
+        }
+        if (activePresentation === presentation) {
+            activeJob = job
+        } else if (job.isActive) {
+            job.cancel()
+        }
     }
 
     private fun pump() {
-        if (activeJob?.isActive == true) return
+        if (!scope.isActive || activePresentation != null) return
 
         val undoPrompt = activeUndoPrompt
         if (undoPrompt != null) {
@@ -161,50 +196,31 @@ internal class RootSnackbarCoordinator(
             activeUndoMessage = message
             activeNormalRequest = null
             activeIsUndoFeedback = false
-            lateinit var launchedJob: Job
-            launchedJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    val result = presenter.show(
-                        message = message,
-                        actionLabel = "撤销",
-                        duration = SnackbarDuration.Long
-                    )
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeUndoTokenId = null
-                        activeUndoMessage = null
-                    }
-                    when (result) {
-                        SnackbarResult.ActionPerformed -> {
-                            if (activeUndoPrompt?.tokenId == tokenId) {
-                                activeUndoPrompt = null
-                            }
-                            onUndoAction(tokenId)
-                            if (undoPrompt.pendingCount > 1 && activeUndoPrompt == null) {
-                                // 栈内仍有待接续的前序删除撤销项，等待 currentPrompt 推送新栈顶后再泵送，防止提前消耗 deferredNormal
-                                return@launch
-                            }
-                        }
-                        SnackbarResult.Dismissed -> {
-                            // 仅当未被新 token 接管且未外部失效时，才通知仓库按自然超时/主动关闭清栈
-                            if (activeUndoPrompt?.tokenId == tokenId) {
-                                activeUndoPrompt = null
-                                onUndoNaturalDismiss(tokenId)
-                            }
+            launchPresentation { presentation ->
+                val result = presenter.show(
+                    message = message,
+                    actionLabel = "撤销",
+                    duration = SnackbarDuration.Long
+                )
+                ensureActive()
+                if (!finishPresentation(presentation)) return@launchPresentation
+                when (result) {
+                    SnackbarResult.ActionPerformed -> {
+                        if (activeUndoPrompt?.tokenId == tokenId) activeUndoPrompt = null
+                        onUndoAction(tokenId)
+                        if (undoPrompt.pendingCount > 1 && activeUndoPrompt == null) {
+                            // 等待仓库推送前序撤销项，再恢复普通提示。
+                            return@launchPresentation
                         }
                     }
-                    pump()
-                } catch (cancelled: CancellationException) {
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeUndoTokenId = null
-                        activeUndoMessage = null
+                    SnackbarResult.Dismissed -> {
+                        if (activeUndoPrompt?.tokenId == tokenId) {
+                            activeUndoPrompt = null
+                            onUndoNaturalDismiss(tokenId)
+                        }
                     }
-                    throw cancelled
                 }
-            }
-            if (launchedJob.isActive) {
-                activeJob = launchedJob
+                pump()
             }
             return
         }
@@ -213,29 +229,14 @@ internal class RootSnackbarCoordinator(
         if (feedback != null) {
             activeIsUndoFeedback = true
             activeNormalRequest = null
-            lateinit var launchedJob: Job
-            launchedJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    presenter.show(
-                        message = feedback.message,
-                        actionLabel = null,
-                        duration = if (feedback.isError) SnackbarDuration.Long else SnackbarDuration.Short
-                    )
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeIsUndoFeedback = false
-                    }
-                    pump()
-                } catch (cancelled: CancellationException) {
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeIsUndoFeedback = false
-                    }
-                    throw cancelled
-                }
-            }
-            if (launchedJob.isActive) {
-                activeJob = launchedJob
+            launchPresentation { presentation ->
+                presenter.show(
+                    message = feedback.message,
+                    actionLabel = null,
+                    duration = if (feedback.isError) SnackbarDuration.Long else SnackbarDuration.Short
+                )
+                ensureActive()
+                if (finishPresentation(presentation)) pump()
             }
             return
         }
@@ -249,34 +250,23 @@ internal class RootSnackbarCoordinator(
             }
             activeNormalRequest = normal
             activeIsUndoFeedback = false
-            lateinit var launchedJob: Job
-            launchedJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            launchPresentation { presentation ->
                 try {
                     val result = presenter.show(
                         message = normal.message,
                         actionLabel = normal.actionLabel,
                         duration = normal.duration
                     )
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeNormalRequest = null
-                    }
+                    ensureActive()
+                    if (!finishPresentation(presentation)) return@launchPresentation
                     if (result == SnackbarResult.ActionPerformed && normal.isStillValid()) {
                         normal.onAction?.invoke()
                     }
+                } finally {
+                    finishPresentation(presentation)
                     normal.onFinished?.invoke()
-                    pump()
-                } catch (cancelled: CancellationException) {
-                    if (activeJob === launchedJob) {
-                        activeJob = null
-                        activeNormalRequest = null
-                    }
-                    normal.onFinished?.invoke()
-                    throw cancelled
                 }
-            }
-            if (launchedJob.isActive) {
-                activeJob = launchedJob
+                pump()
             }
             return
         }

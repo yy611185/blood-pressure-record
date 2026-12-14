@@ -33,8 +33,8 @@ enum class ReminderType(
 
 class ReminderScheduler(
     private val context: Context,
-    private val zoneId: ZoneId = ZoneId.systemDefault(),
-    private val now: () -> LocalDateTime = { LocalDateTime.now() }
+    private val zoneId: ZoneId? = null,
+    private val now: (() -> LocalDateTime)? = null
 ) {
     private val alarmManager = context.getSystemService(AlarmManager::class.java)
 
@@ -64,27 +64,22 @@ class ReminderScheduler(
             alarmManager.cancel(pendingIntent)
             return
         }
-        val triggerAt = ReminderTimeCalculator.nextTriggerMillis(timeText, now(), zoneId)
+        val activeZone = zoneId ?: ZoneId.systemDefault()
+        val triggerAt = ReminderTimeCalculator.nextTriggerMillis(timeText, now?.invoke() ?: LocalDateTime.now(activeZone), activeZone)
             ?: run {
                 // 时间被改坏时也要清理旧闹钟，不能让已失效的配置继续触发。
                 alarmManager.cancel(pendingIntent)
                 return
             }
-        // 血压提醒对时间敏感：优先使用精确闹钟；用户在系统里撤销精确闹钟权限时
-        // 回退到非精确闹钟，保证提醒仍然会到达。
         if (canScheduleExactAlarms()) {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerAt,
-                pendingIntent
-            )
-        } else {
-            alarmManager.setAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerAt,
-                pendingIntent
-            )
+            try {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
+                return
+            } catch (_: SecurityException) {
+                // 授权检查和提交闹钟之间，系统仍可能拒绝精确排程。
+            }
         }
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
     }
 
     private fun canScheduleExactAlarms(): Boolean {

@@ -7,7 +7,29 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "measurement_sessions",
-    indices = [Index(value = ["measuredAt"])]
+    indices = [
+        Index(
+            name = "index_measurement_sessions_measuredAt_covering",
+            value = [
+                "measuredAt",
+                "id",
+                "avgSystolic",
+                "avgDiastolic",
+                "avgPulse",
+                "category",
+                "highRiskAlertTriggered"
+            ],
+            orders = [
+                Index.Order.DESC,
+                Index.Order.ASC,
+                Index.Order.ASC,
+                Index.Order.ASC,
+                Index.Order.ASC,
+                Index.Order.ASC,
+                Index.Order.ASC
+            ]
+        )
+    ]
 )
 data class MeasurementSessionEntity(
     @PrimaryKey val id: String,

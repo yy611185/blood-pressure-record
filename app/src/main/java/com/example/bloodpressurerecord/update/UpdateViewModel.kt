@@ -51,7 +51,8 @@ class UpdateViewModel(
 
     init {
         viewModelScope.launch {
-            preferences.settings.collect { settings ->
+            preferences.snapshot.collect { snap ->
+                val settings = snap.settings
                 val browserDeferral = pendingBrowserDeferral
                 val effectiveSettings = if (browserDeferral == null) settings else {
                     val (versionCode, until) = browserDeferral
@@ -63,7 +64,9 @@ class UpdateViewModel(
                 }
                 mutableState.update { it.copy(settings = effectiveSettings) }
                 if (!initialized) {
-                    val cached = repository.cachedManifest()
+                    val cached = snap.cachedManifestJson?.let { raw ->
+                        try { UpdateManifest.parse(raw) } catch (_: IllegalArgumentException) { null }
+                    }
                     if (cached != null) {
                         acceptManifest(cached)
                     }
@@ -255,6 +258,9 @@ class UpdateViewModel(
         }
         preferenceAction { preferences.dismissRequired(manifest.versionCode, until) }
     }
+
+    internal fun newerManifest(state: UpdateUiState): UpdateManifest? =
+        state.manifest?.takeIf { it.versionCode > currentVersionCode }
 
     /** Called only after ACTION_VIEW succeeds, including for an external fallback channel. */
     fun onBrowserOpened(versionCode: Long) {

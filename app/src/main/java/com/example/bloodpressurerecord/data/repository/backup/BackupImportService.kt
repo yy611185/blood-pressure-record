@@ -15,6 +15,7 @@ import com.example.bloodpressurerecord.domain.calculator.MeasurementDerivation
 import com.example.bloodpressurerecord.domain.calculator.CategoryCalculator
 import com.example.bloodpressurerecord.domain.calculator.BloodPressureRules
 import com.example.bloodpressurerecord.domain.model.AverageStrategy
+import com.example.bloodpressurerecord.domain.model.BloodPressureCategory
 import com.example.bloodpressurerecord.domain.model.ReadingValue
 import com.example.bloodpressurerecord.domain.time.MeasurementTimestampValidator
 import java.io.FilterInputStream
@@ -43,6 +44,7 @@ object BackupImportLimits {
     const val MAX_TOTAL_UNCOMPRESSED_BYTES = 128L * 1024 * 1024
     const val MAX_WORKSHEET_XML_ENTRIES = 64
     const val MIN_INFLATE_RATIO = 0.01
+    const val EARLY_RATIO_CHECK_BYTES = 1024L * 1024L
 }
 
 enum class BackupImportErrorCode {
@@ -222,7 +224,7 @@ class BackupImportService(
         ).also { preview ->
             val volume = document.meta["backup_volume_index"]
             val total = document.meta["backup_volume_count"]
-            if (volume != null && total != null) {
+            if (volume != null && (total?.toIntOrNull() ?: 0) > 1) {
                 preview.volumeDescription = "分卷备份第 $volume/$total 卷（共 ${document.meta["backup_total_records"].orEmpty()} 次测量）。" +
                     "请逐卷恢复全部文件，含药品的卷需勾选恢复用药数据。用户资料和设置只在第一卷。"
             }
@@ -237,15 +239,21 @@ class BackupImportService(
         require(options.hasSelection) { "请至少选择一项导入内容" }
         val errors = if (options.importMeasurements) preview.errors.toMutableList() else mutableListOf()
         val records = if (options.importMeasurements) preview.preparedRecords else emptyList()
-        database.withTransaction {
+        val replacedCount = database.withTransaction {
+            val dao = database.measurementSessionDao()
+            var replaced = 0
             records.chunked(DATABASE_BATCH_SIZE).forEachIndexed { batchIndex, batch ->
                 batch.indices.forEach { indexInBatch ->
                     beforeRecordWrite(batchIndex * DATABASE_BATCH_SIZE + indexInBatch)
                 }
                 val ids = batch.map { it.session.id }
-                database.measurementSessionDao().deleteReadingsBySessionIds(ids)
-                database.measurementSessionDao().insertSessions(batch.map { it.session })
-                database.measurementSessionDao().insertReadings(batch.flatMap { it.readings })
+                val existingInBatch = dao.getExistingSessionIds(ids)
+                replaced += existingInBatch.size
+                if (existingInBatch.isNotEmpty()) {
+                    dao.deleteReadingsBySessionIds(existingInBatch)
+                }
+                dao.insertSessions(batch.map { it.session })
+                dao.insertReadings(batch.flatMap { it.readings })
             }
             if (options.restoreUserProfile && preview.userProfile.isNotEmpty()) {
                 val profile = preview.userProfile
@@ -262,6 +270,7 @@ class BackupImportService(
                 )
             }
             if (options.restoreMedications) importMedications(preview)
+            replaced
         }
         onDatabaseCommitted()
 
@@ -282,8 +291,8 @@ class BackupImportService(
         }
 
         BackupImportResult(
-            insertedCount = if (options.importMeasurements) preview.insertedCount else 0,
-            replacedCount = if (options.importMeasurements) preview.replacedCount else 0,
+            insertedCount = records.size - replacedCount,
+            replacedCount = replacedCount,
             correctedCount = if (options.importMeasurements) preview.correctedCount else 0,
             skippedCount = if (options.importMeasurements) preview.skippedCount else 0,
             readingCount = if (options.importMeasurements) preview.readingCount else 0,
@@ -299,35 +308,29 @@ class BackupImportService(
         val dao = database.medicationDao()
         val existing = dao.getMedicationsWithTimes()
         // 旧数据可能有同名同剂量、创建时刻也相同的行，沿用原先的最小 id 匹配。
-        val medicationsByIdentity = existing.asReversed().associateBy {
-            Triple(it.medication.name, it.medication.dosage, it.medication.createdAt)
-        }
+        val medicationsByIdentity = existing.asReversed().associate {
+            val medication = it.medication
+            Triple(medication.name, medication.dosage, medication.createdAt) to medication
+        }.toMutableMap()
         val timesBySlot = existing.flatMap { it.times }.sortedByDescending { it.id }
             .associateBy { it.medicationId to it.timeText }.toMutableMap()
         val medicationIds = mutableMapOf<String, Long>()
         preview.medications.forEach { source ->
-            val match = medicationsByIdentity[Triple(source.name, source.dosage, source.createdAt)]
-            val localId = if (match != null) {
-                dao.updateMedication(
-                    match.medication.copy(
-                        name = source.name,
-                        dosage = source.dosage,
-                        enabled = source.enabled,
-                        createdAt = source.createdAt
-                    )
-                )
-                match.medication.id
+            val identity = Triple(source.name, source.dosage, source.createdAt)
+            val match = medicationsByIdentity[identity]
+            val medication = if (match != null) {
+                match.copy(enabled = source.enabled).also { dao.updateMedication(it) }
             } else {
-                dao.insertMedication(
-                    MedicationEntity(
-                        name = source.name,
-                        dosage = source.dosage,
-                        enabled = source.enabled,
-                        createdAt = source.createdAt
-                    )
+                val newMedication = MedicationEntity(
+                    name = source.name,
+                    dosage = source.dosage,
+                    enabled = source.enabled,
+                    createdAt = source.createdAt
                 )
+                newMedication.copy(id = dao.insertMedication(newMedication))
             }
-            medicationIds[source.backupId] = localId
+            medicationsByIdentity[identity] = medication
+            medicationIds[source.backupId] = medication.id
         }
 
         val localTimes = mutableMapOf<String, MedicationTimeEntity>()
@@ -345,16 +348,24 @@ class BackupImportService(
             timesBySlot[slot] = time
             localTimes[source.backupId] = time
         }
-        preview.medicationLogs.forEach { source ->
-            val time = localTimes.getValue(source.timeBackupId)
-            dao.insertLog(
-                MedicationIntakeLogEntity(
+        if (preview.medicationLogs.isNotEmpty()) {
+            val logBatch = ArrayList<MedicationIntakeLogEntity>(MEDICATION_LOG_BATCH_SIZE)
+            for (source in preview.medicationLogs) {
+                val time = localTimes.getValue(source.timeBackupId)
+                logBatch += MedicationIntakeLogEntity(
                     medicationId = time.medicationId,
                     timeId = time.id,
                     epochDay = source.epochDay,
                     takenAt = source.takenAt
                 )
-            )
+                if (logBatch.size == MEDICATION_LOG_BATCH_SIZE) {
+                    dao.insertLogs(logBatch)
+                    logBatch.clear()
+                }
+            }
+            if (logBatch.isNotEmpty()) {
+                dao.insertLogs(logBatch)
+            }
         }
     }
 
@@ -449,42 +460,57 @@ class BackupImportService(
         }
 
         // 显式策略优先；v2 按三项代表值反推策略，但不因此替换备份中的代表值。
-        val allDerived = MeasurementDerivation.derive(readingValues, AverageStrategy.ALL)
-        val strategy = if (explicitStrategy != null) {
-            explicitStrategy
-        } else if (matchesBackupAverages(source, allDerived)) {
-            AverageStrategy.ALL
+        val strategy: AverageStrategy
+        val derived: com.example.bloodpressurerecord.domain.calculator.MeasurementDerivedValues
+        if (explicitStrategy != null) {
+            strategy = explicitStrategy
+            derived = MeasurementDerivation.derive(readingValues, explicitStrategy)
         } else {
-            MeasurementDerivation.derive(readingValues, AverageStrategy.DISCARD_FIRST)
-                .takeIf { matchesBackupAverages(source, it) }
-                ?.let { AverageStrategy.DISCARD_FIRST }
-                ?: AverageStrategy.ALL
+            val allDerived = MeasurementDerivation.derive(readingValues, AverageStrategy.ALL)
+            if (matchesBackupAverages(source, allDerived)) {
+                strategy = AverageStrategy.ALL
+                derived = allDerived
+            } else {
+                val discardFirstDerived = MeasurementDerivation.derive(readingValues, AverageStrategy.DISCARD_FIRST)
+                if (matchesBackupAverages(source, discardFirstDerived)) {
+                    strategy = AverageStrategy.DISCARD_FIRST
+                    derived = discardFirstDerived
+                } else {
+                    strategy = AverageStrategy.ALL
+                    derived = allDerived
+                }
+            }
         }
-        val derived = MeasurementDerivation.derive(readingValues, strategy)
         // 合法备份保留保存时的代表值，避免换机或升级导入后历史趋势变化。
+        val backupPulseInvalid = source.backupAvgPulseWasInvalid ||
+            (source.backupAvgPulse != null && source.backupAvgPulse !in MeasurementInputRules.PULSE_RANGE)
         val backupAverage = if (source.backupAvgSystolic != null && source.backupAvgDiastolic != null) {
-            ReadingValue(source.backupAvgSystolic, source.backupAvgDiastolic, source.backupAvgPulse)
+            val pulse = if (backupPulseInvalid) derived.average.avgPulse else source.backupAvgPulse
+            ReadingValue(source.backupAvgSystolic, source.backupAvgDiastolic, pulse)
                 .takeIf { MeasurementInputRules.validateReading(it) == null }
         } else null
         val average = backupAverage?.let {
             derived.average.copy(avgSystolic = it.systolic, avgDiastolic = it.diastolic, avgPulse = it.pulse)
         } ?: derived.average
         val category = if (backupAverage != null) {
-            source.backupLevel?.takeIf { it.isNotBlank() }
+            source.backupLevel?.takeIf { it.isNotBlank() }?.let(BloodPressureCategory::canonicalName)
                 ?: CategoryCalculator.calculate(average.avgSystolic, average.avgDiastolic).name
         } else derived.category.name
         // 保留历史风险提示，并检查每组原始读数及实际恢复的代表值。
         val highRisk = source.backupHighAlert == true ||
             BloodPressureRules.containsHighRiskReading(readingValues, average)
-        val createdAt = parseDateTime(source.createdAt, zoneId) ?: measuredAt
-        val updatedAt = parseDateTime(source.updatedAt, zoneId) ?: createdAt
+        val parsedCreatedAt = parseDateTime(source.createdAt, zoneId)
+        val parsedUpdatedAt = parseDateTime(source.updatedAt, zoneId)
+        val createdAt = parsedCreatedAt ?: measuredAt
+        val updatedAt = parsedUpdatedAt ?: createdAt
         val (symptomsJson, symptomsCorrected) = normalizeSymptomsJson(source.symptomsJson)
         val corrected = source.backupGroupCount != readingValues.size ||
             backupAverage == null ||
+            backupPulseInvalid ||
             source.backupLevel.isNullOrBlank() ||
             source.backupHighAlert != highRisk ||
-            parseDateTime(source.createdAt, zoneId) == null ||
-            parseDateTime(source.updatedAt, zoneId) == null ||
+            parsedCreatedAt == null ||
+            parsedUpdatedAt == null ||
             symptomsCorrected
 
         val session = MeasurementSessionEntity(
@@ -577,7 +603,7 @@ class BackupImportService(
     }
 
     private fun isValidTime(value: String): Boolean {
-        return Regex("^(?:[01]\\d|2[0-3]):[0-5]\\d$").matches(value)
+        return TIME_PATTERN.matches(value)
     }
 
     private fun BackupImportMeasurement.error(
@@ -629,6 +655,8 @@ class BackupImportService(
 
     companion object {
         private const val DATABASE_BATCH_SIZE = 250
+        private const val MEDICATION_LOG_BATCH_SIZE = 500
+        private val TIME_PATTERN = Regex("^(?:[01]\\d|2[0-3]):[0-5]\\d$")
         private val DATE_TIME_FORMATTER = DateTimeFormatter
             .ofPattern("uuuu-MM-dd HH:mm:ss")
             .withResolverStyle(ResolverStyle.STRICT)

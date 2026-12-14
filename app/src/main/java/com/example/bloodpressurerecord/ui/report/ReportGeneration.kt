@@ -12,11 +12,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 
-data class ReportArtifact(val file: File, val plan: ReportLayoutPlan)
+data class ReportArtifact(val file: File, val plan: ReportLayoutPlan, val cacheGeneration: Long = 0L)
 
 /** 可替换的生成边界，ViewModel 测试不需要 Canvas、Room 或 Android Context。 */
 interface ReportGenerator {
-    suspend fun generate(report: BpReport): ReportArtifact
+    val generation: Long get() = 0L
+    suspend fun generate(report: BpReport, expectedGeneration: Long = generation): ReportArtifact
     fun discard(artifact: ReportArtifact)
     fun cleanup()
 }
@@ -25,19 +26,20 @@ class DefaultReportGenerator(
     private val renderer: PdfReportRenderer,
     private val cache: ReportCache
 ) : ReportGenerator {
-    override suspend fun generate(report: BpReport): ReportArtifact {
-        val cacheGeneration = cache.generation
+    override val generation: Long get() = cache.generation
+
+    override suspend fun generate(report: BpReport, expectedGeneration: Long): ReportArtifact {
         var pendingFile: File? = null
         try {
             return withContext(Dispatchers.IO) {
                 val taskContext = currentCoroutineContext()
                 val plan = ReportLayoutPlanner.plan(report, ReportTheme.layoutSpec, renderer.textMetrics())
-                val file = cache.create(report.period, cacheGeneration)
+                val file = cache.create(report.period, expectedGeneration)
                 pendingFile = file
                 renderer.render(plan, file, isCancelled = {
-                    !taskContext.isActive || cache.generation != cacheGeneration
+                    !taskContext.isActive || cache.generation != expectedGeneration
                 })
-                ReportArtifact(file, plan)
+                ReportArtifact(file, plan, expectedGeneration)
             }
         } catch (error: Throwable) {
             pendingFile?.let(cache::discard)

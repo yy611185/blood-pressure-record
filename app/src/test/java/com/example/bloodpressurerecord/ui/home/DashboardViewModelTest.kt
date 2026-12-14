@@ -56,7 +56,7 @@ class DashboardViewModelTest {
         )
         val vm = DashboardViewModel(
             FakeRepository(emptyMap(), latestFlow = flowOf(latest)),
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today),
             zoneConfigRepository = FakeZoneConfigRepository(observedConfig = delayedConfig)
         )
@@ -78,7 +78,7 @@ class DashboardViewModelTest {
         val configRepo = FakeZoneConfigRepository()
         val vm = DashboardViewModel(
             FakeRepository(emptyMap(), latestFlow = latest),
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today),
             zoneConfigRepository = configRepo
         )
@@ -115,7 +115,7 @@ class DashboardViewModelTest {
         val configRepo = FakeZoneConfigRepository()
         val vm = DashboardViewModel(
             FakeRepository(emptyMap(), latestFlow = flowOf(latest)),
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today),
             zoneConfigRepository = configRepo
         )
@@ -152,7 +152,7 @@ class DashboardViewModelTest {
         )
         val vm = DashboardViewModel(
             FakeRepository(emptyMap(), latestFlow = latest),
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today)
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.bpRangeState.collect {} }
@@ -177,7 +177,7 @@ class DashboardViewModelTest {
         val todayTicks = MutableStateFlow(day1)
         val vm = DashboardViewModel(
             repository = repo,
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = todayTicks
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
@@ -210,7 +210,7 @@ class DashboardViewModelTest {
                 summary("morning-first", today, 7, 0, 120, 80)
             )
         )
-        val vm = DashboardViewModel(repo, zoneId = zone, todayTicks = flowOf(today))
+        val vm = DashboardViewModel(repo, computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone, todayTicks = flowOf(today))
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -257,7 +257,7 @@ class DashboardViewModelTest {
         )
         val vm = DashboardViewModel(
             repository = repo,
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today),
             zoneConfigRepository = FakeZoneConfigRepository(initial = customConfig)
         )
@@ -279,7 +279,7 @@ class DashboardViewModelTest {
         // 2026-07-22 是周三，本周一应为 7/20，周日为 7/26。
         val today = LocalDate.of(2026, 7, 22)
         val repo = FakeRepository(countsByRangeStart = emptyMap())
-        val vm = DashboardViewModel(repo, zoneId = zone, todayTicks = flowOf(today))
+        val vm = DashboardViewModel(repo, computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone, todayTicks = flowOf(today))
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
 
@@ -307,7 +307,7 @@ class DashboardViewModelTest {
             latestFlow = latest,
             sessionFlows = mapOf("earlier" to earlierFlow, "newest" to newestFlow)
         )
-        val vm = DashboardViewModel(repo, zoneId = zone, todayTicks = flowOf(today))
+        val vm = DashboardViewModel(repo, computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone, todayTicks = flowOf(today))
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
         advanceUntilIdle()
         assertEquals("earlier", vm.uiState.value.latest?.id)
@@ -332,7 +332,7 @@ class DashboardViewModelTest {
         val vm = DashboardViewModel(
             repository = FakeRepository(emptyMap()),
             medicationRepository = medication,
-            zoneId = zone,
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone,
             todayTicks = flowOf(today)
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
@@ -370,7 +370,7 @@ class DashboardViewModelTest {
         val vm = DashboardViewModel(
             repository = FakeRepository(emptyMap()),
             medicationRepository = medication,
-            zoneId = zone
+            computeContext = kotlinx.coroutines.Dispatchers.Main, zoneId = zone
         )
         val feedback = mutableListOf<MedicationFeedback>()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {

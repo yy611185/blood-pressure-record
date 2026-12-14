@@ -47,6 +47,8 @@ data class UpdateManifest(
         const val MAX_JSON_BYTES = 256 * 1024
         private val json = Json { isLenient = false; ignoreUnknownKeys = true }
         private val versionPattern = Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
+        private val intPattern = Regex("0|[1-9][0-9]*")
+        private val sha256Pattern = Regex("[a-fA-F0-9]{64}")
 
         fun parse(text: String): UpdateManifest {
             require(text.toByteArray(Charsets.UTF_8).size <= MAX_JSON_BYTES) { "更新清单过大" }
@@ -59,7 +61,7 @@ data class UpdateManifest(
             }
             fun integer(name: String): Long {
                 val value = root[name] as? JsonPrimitive
-                require(value != null && !value.isString && Regex("0|[1-9][0-9]*").matches(value.content)) {
+                require(value != null && !value.isString && intPattern.matches(value.content)) {
                     "更新清单字段 $name 必须为整数"
                 }
                 return value.content.toLongOrNull()
@@ -73,7 +75,7 @@ data class UpdateManifest(
             val size = integer("size")
             require(size in 1..UpdateUrls.MAX_APK_BYTES) { "安装包大小无效" }
             val sha256 = string("sha256")
-            require(Regex("[a-fA-F0-9]{64}").matches(sha256)) { "安装包摘要格式错误" }
+            require(sha256Pattern.matches(sha256)) { "安装包摘要格式错误" }
             val apk = string("apk")
             val url = string("url")
             UpdateUrls.validateApk(url, version, apk)
@@ -129,17 +131,17 @@ object UpdateUrls {
         else validateApk(url, version, apk)
     }
 
-    /** Prefer an explicitly advertised, independently validated direct mirror for browser downloads. */
-    fun preferredDownload(manifest: UpdateManifest): String = directDownload(manifest) ?: manifest.url
-
     /** Only explicitly advertised mirrors passing the exact direct endpoint checks are eligible. */
     fun directDownload(manifest: UpdateManifest): String? = manifest.mirrors.firstOrNull { url ->
         runCatching { validateDirectApk(url, manifest.version, manifest.apk) }.isSuccess
     }
 
+    private val apkFilenamePattern = Regex("[A-Za-z0-9.-]+\\.apk")
+    private val releasePathPattern = Regex("/yy611185/blood-pressure-record/releases(?:/tag/[A-Za-z0-9._-]+)?")
+
     private fun validateApkEndpoint(url: String, version: String, apk: String, authority: String) {
         val expected = "blood-pressure-record-v$version-release.apk"
-        require(apk == expected && Regex("[A-Za-z0-9.-]+\\.apk").matches(apk)) { "安装包文件名无效" }
+        require(apk == expected && apkFilenamePattern.matches(apk)) { "安装包文件名无效" }
         val uri = parseUri(url)
         // Exact authority also rejects alternate port spellings, user info and encoded hosts.
         require(uri.scheme == "https" && uri.rawAuthority == authority &&
@@ -151,7 +153,7 @@ object UpdateUrls {
 
     fun validateRelease(url: String) {
         val uri = trustedUri(url, "github.com")
-        require(Regex("/yy611185/blood-pressure-record/releases(?:/tag/[A-Za-z0-9._-]+)?").matches(uri.rawPath ?: "")) {
+        require(releasePathPattern.matches(uri.rawPath ?: "")) {
             "备用发布地址无效"
         }
     }

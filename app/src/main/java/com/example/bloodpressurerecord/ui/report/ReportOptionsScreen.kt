@@ -420,8 +420,12 @@ private fun CustomPeriodDialog(state: ReportUiState, viewModel: ReportViewModel,
         onDismissRequest = onDismiss,
         title = { Text("自定义统计周期") },
         text = {
+            val dialogScroll = rememberScrollState()
+            LaunchedEffect(error, dialogScroll.maxValue) {
+                if (error.isNotEmpty()) dialogScroll.scrollTo(dialogScroll.maxValue)
+            }
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
+                Modifier.verticalScroll(dialogScroll),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(

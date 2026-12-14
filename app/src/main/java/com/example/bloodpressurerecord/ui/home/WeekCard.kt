@@ -499,21 +499,97 @@ private fun WeekRangeCapsuleChart(
         }
         val plotCoreHeightDp = 104.dp
         val plotTotalHeightDp = plotCoreHeightDp + labelBandDp * 2
+        val plotTopPx = with(density) { labelBandDp.toPx() }
+        val plotHeightPx = with(density) { plotCoreHeightDp.toPx() }
+        val minCapsuleHeightPx = with(density) { 16.dp.toPx() }
+        val dashEffect = remember(density) {
+            with(density) { PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx())) }
+        }
+        val guideColor = colors.outline.copy(alpha = 0.45f)
+        val refTextColor = colors.onSurfaceVariant.copy(alpha = 0.78f)
+        val refSysLayout = remember(axis.refSystolic, showAxisLabels, axisRefLabelStyle, refTextColor, density) {
+            if (showAxisLabels && axis.refSystolic != null) {
+                textMeasurer.measure(
+                    axis.refSystolic.toString(),
+                    style = axisRefLabelStyle.copy(color = refTextColor),
+                    softWrap = false
+                )
+            } else null
+        }
+        val refDiaLayout = remember(axis.refDiastolic, showAxisLabels, axisRefLabelStyle, refTextColor, density) {
+            if (showAxisLabels && axis.refDiastolic != null) {
+                textMeasurer.measure(
+                    axis.refDiastolic.toString(),
+                    style = axisRefLabelStyle.copy(color = refTextColor),
+                    softWrap = false
+                )
+            } else null
+        }
+
+        val dayLooks = state.week.map { day -> if (day.hasReadings) gradeLook(day.categoryName()) else null }
+        val dayGeometries = remember(state.week, axis, plotTopPx, plotHeightPx, minCapsuleHeightPx) {
+            state.week.map { day ->
+                if (day.hasReadings) {
+                    WeekRangeChartMath.computeCapsuleGeometry(
+                        systolic = day.averageSystolic!!,
+                        diastolic = day.averageDiastolic!!,
+                        axis = axis,
+                        plotTopPx = plotTopPx,
+                        plotHeightPx = plotHeightPx,
+                        minCapsuleHeightPx = minCapsuleHeightPx
+                    )
+                } else null
+            }
+        }
+        // Pre-measure inline numbers ONCE in composition instead of 14x per DrawScope frame!
+        val dayValueLayouts = remember(
+            state.week, selectedDate, showInlineNumbers, valueLabelStyle,
+            colors.error, colors.onSurface, colors.onSurfaceVariant, dayLooks, density
+        ) {
+            if (!showInlineNumbers) emptyList()
+            else state.week.mapIndexed { idx, day ->
+                val look = dayLooks[idx]
+                if (!day.hasReadings || look == null) null
+                else {
+                    val isSel = selectedDate == day.date
+                    val sysColor = when {
+                        day.containsHighRiskReading -> colors.error
+                        isSel -> look.ink
+                        else -> colors.onSurface
+                    }
+                    val diaColor = if (isSel) look.ink else colors.onSurfaceVariant
+                    val sysLayout = textMeasurer.measure(
+                        text = day.averageSystolic.toString(),
+                        style = valueLabelStyle.copy(
+                            color = sysColor,
+                            fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.Bold
+                        ),
+                        softWrap = false,
+                        maxLines = 1
+                    )
+                    val diaLayout = textMeasurer.measure(
+                        text = day.averageDiastolic.toString(),
+                        style = valueLabelStyle.copy(
+                            color = diaColor,
+                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.SemiBold
+                        ),
+                        softWrap = false,
+                        maxLines = 1
+                    )
+                    sysLayout to diaLayout
+                }
+            }
+        }
 
         Box(Modifier.fillMaxWidth()) {
-            // 背景参考虚线层（与 7 列使用完全一致的顶部 labelBandDp 与核心 plotCoreHeightDp，严丝合缝对齐）
+            // Single shared Canvas renders reference lines + all 7 capsules + pre-measured inline numbers
+            // (replaces 8 separate Canvases, 8 TextMeasurers, 14 Animatables, and per-draw measure calls!).
             Canvas(
                 Modifier
                     .fillMaxWidth()
                     .height(plotTotalHeightDp)
             ) {
-                val plotTopPx = labelBandDp.toPx()
-                val plotHeightPx = plotCoreHeightDp.toPx()
                 val lineStartX = axisGutterDp.toPx()
-                val dashEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()))
-                val guideColor = colors.outline.copy(alpha = 0.45f)
-                val refTextColor = colors.onSurfaceVariant.copy(alpha = 0.78f)
-
                 val sysRefY = axis.refSystolic?.let {
                     WeekRangeChartMath.valueToY(it, axis, plotTopPx, plotHeightPx)
                 }
@@ -529,12 +605,7 @@ private fun WeekRangeCapsuleChart(
                         strokeWidth = 1.dp.toPx(),
                         pathEffect = dashEffect
                     )
-                    if (showAxisLabels) {
-                        val layout = textMeasurer.measure(
-                            axis.refSystolic.toString(),
-                            style = axisRefLabelStyle.copy(color = refTextColor),
-                            softWrap = false
-                        )
+                    refSysLayout?.let { layout ->
                         drawText(
                             textLayoutResult = layout,
                             topLeft = Offset(
@@ -554,24 +625,116 @@ private fun WeekRangeCapsuleChart(
                         pathEffect = dashEffect
                     )
                     val enoughGapFromSys = sysRefY == null || kotlin.math.abs(y - sysRefY) >= sampleAxisRefSize.height + 2.dp.toPx()
-                    if (showAxisLabels && enoughGapFromSys) {
-                        val layout = textMeasurer.measure(
-                            axis.refDiastolic.toString(),
-                            style = axisRefLabelStyle.copy(color = refTextColor),
-                            softWrap = false
-                        )
-                        drawText(
-                            textLayoutResult = layout,
-                            topLeft = Offset(
-                                x = (lineStartX - layout.size.width - gutterGapPx).coerceAtLeast(0f),
-                                y = (y - layout.size.height / 2f).coerceIn(0f, size.height - layout.size.height)
+                    if (enoughGapFromSys) {
+                        refDiaLayout?.let { layout ->
+                            drawText(
+                                textLayoutResult = layout,
+                                topLeft = Offset(
+                                    x = (lineStartX - layout.size.width - gutterGapPx).coerceAtLeast(0f),
+                                    y = (y - layout.size.height / 2f).coerceIn(0f, size.height - layout.size.height)
+                                )
                             )
+                        }
+                    }
+                }
+
+                val cols = state.week.size.coerceAtLeast(1)
+                val gap = WeekSpacing.toPx()
+                val colWidth = ((size.width - lineStartX - gap * (cols - 1)) / cols).coerceAtLeast(1f)
+                val textGapPx = 3.dp.toPx()
+                val padTopPx = 4.dp.toPx()
+
+                for (index in state.week.indices) {
+                    val day = state.week[index]
+                    val colLeft = lineStartX + index * (colWidth + gap)
+                    val centerX = colLeft + colWidth / 2f
+                    val isSelected = selectedDate == day.date && day.hasReadings
+                    val isFuture = day.date.isAfter(state.today)
+                    val look = dayLooks[index]
+                    val geom = dayGeometries[index]
+
+                    if (day.hasReadings && look != null && geom != null) {
+                        val topY = geom.topPx + padTopPx
+                        val bottomY = geom.bottomPx + padTopPx
+                        val capsuleWidth = (if (isSelected) 14.dp else 12.dp).toPx().coerceAtMost(colWidth * 0.52f)
+                        val capRadius = capsuleWidth / 2f
+                        val endpointRadius = (if (isSelected) 4.4.dp else 3.8.dp).toPx().coerceAtMost(capRadius - 1.dp.toPx())
+                        val bodyTop = (topY - capRadius).coerceAtLeast(0f)
+                        val bodyBottom = (bottomY + capRadius).coerceAtMost(size.height)
+                        val bodyHeight = (bodyBottom - bodyTop).coerceAtLeast(capsuleWidth)
+
+                        drawRoundRect(
+                            color = look.mid.copy(alpha = if (isSelected) 0.45f else 0.28f),
+                            topLeft = Offset(centerX - capRadius, bodyTop),
+                            size = Size(capsuleWidth, bodyHeight),
+                            cornerRadius = CornerRadius(capRadius, capRadius)
+                        )
+                        if (day.containsHighRiskReading) {
+                            drawRoundRect(
+                                color = colors.error,
+                                topLeft = Offset(centerX - capRadius, bodyTop),
+                                size = Size(capsuleWidth, bodyHeight),
+                                cornerRadius = CornerRadius(capRadius, capRadius),
+                                style = Stroke(width = 1.4.dp.toPx())
+                            )
+                        }
+
+                        val systolicDotColor = if (day.containsHighRiskReading) colors.error else look.ink
+                        drawCircle(
+                            color = systolicDotColor,
+                            radius = endpointRadius,
+                            center = Offset(centerX, topY)
+                        )
+                        drawCircle(
+                            color = colors.surface,
+                            radius = endpointRadius,
+                            center = Offset(centerX, bottomY)
+                        )
+                        drawCircle(
+                            color = look.ink,
+                            radius = endpointRadius,
+                            center = Offset(centerX, bottomY),
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+
+                        if (showInlineNumbers && index < dayValueLayouts.size) {
+                            dayValueLayouts[index]?.let { (sysLayout, diaLayout) ->
+                                val sysTextY = (bodyTop - textGapPx - sysLayout.size.height).coerceAtLeast(0f)
+                                drawText(
+                                    textLayoutResult = sysLayout,
+                                    topLeft = Offset(
+                                        x = (centerX - sysLayout.size.width / 2f)
+                                            .coerceIn(colLeft, (colLeft + colWidth - sysLayout.size.width).coerceAtLeast(colLeft)),
+                                        y = sysTextY
+                                    )
+                                )
+                                val diaTextY = (bodyBottom + textGapPx)
+                                    .coerceAtMost((size.height - diaLayout.size.height).coerceAtLeast(0f))
+                                drawText(
+                                    textLayoutResult = diaLayout,
+                                    topLeft = Offset(
+                                        x = (centerX - diaLayout.size.width / 2f)
+                                            .coerceIn(colLeft, (colLeft + colWidth - diaLayout.size.width).coerceAtLeast(colLeft)),
+                                        y = diaTextY
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        val dashWidth = 10.dp.toPx().coerceAtMost(colWidth * 0.4f)
+                        val dashHeight = 3.dp.toPx()
+                        val midY = plotTopPx + padTopPx + plotHeightPx * 0.55f
+                        drawRoundRect(
+                            color = colors.outlineVariant.copy(alpha = if (isFuture) 0.45f else 0.8f),
+                            topLeft = Offset(centerX - dashWidth / 2f, midY - dashHeight / 2f),
+                            size = Size(dashWidth, dashHeight),
+                            cornerRadius = CornerRadius(dashHeight / 2f, dashHeight / 2f)
                         )
                     }
                 }
             }
 
-            // 前景 7 日胶囊列 + 底部唯一星期轴
+            // Interactive 7-day columns overlay (touch target, focus ring, selection highlight, weekday axis).
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -582,23 +745,16 @@ private fun WeekRangeCapsuleChart(
                     val isSelected = selectedDate == day.date && day.hasReadings
                     val isToday = day.date == state.today
                     val isFuture = day.date.isAfter(state.today)
-                    val categoryName = day.categoryName()
-                    val look = if (day.hasReadings) gradeLook(categoryName) else null
+                    val look = dayLooks[index]
 
                     WeekRangeDayColumn(
                         index = index,
                         day = day,
-                        axis = axis,
                         look = look,
                         isSelected = isSelected,
                         isToday = isToday,
                         isFuture = isFuture,
                         plotTotalHeight = plotTotalHeightDp,
-                        labelBand = labelBandDp,
-                        plotCoreHeight = plotCoreHeightDp,
-                        showInlineNumbers = showInlineNumbers,
-                        valueLabelStyle = valueLabelStyle,
-                        reducedMotion = reducedMotion,
                         onSelect = { onSelectDate(day.date) },
                         modifier = Modifier.weight(1f)
                     )
@@ -612,91 +768,41 @@ private fun WeekRangeCapsuleChart(
 private fun WeekRangeDayColumn(
     index: Int,
     day: DashboardWeekDay,
-    axis: WeekRangeAxis,
     look: GradeLook?,
     isSelected: Boolean,
     isToday: Boolean,
     isFuture: Boolean,
     plotTotalHeight: Dp,
-    labelBand: Dp,
-    plotCoreHeight: Dp,
-    showInlineNumbers: Boolean,
-    valueLabelStyle: TextStyle,
-    reducedMotion: Boolean,
     onSelect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
-    val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer()
     val interactionSource = remember { MutableInteractionSource() }
 
-    val targetHighlight = when {
+    val highlightColor = when {
         isSelected && look != null -> look.soft.copy(alpha = 0.65f)
         else -> Color.Transparent
     }
-    val highlightColor = appMotionColor(
-        targetValue = targetHighlight,
-        reducedMotion = reducedMotion,
-        label = "week_col_highlight",
-        duration = AppMotion.Micro
-    )
 
-    val plotTopPx = with(density) { labelBand.toPx() }
-    val plotHeightPx = with(density) { plotCoreHeight.toPx() }
-    val minCapsuleHeightPx = with(density) { 16.dp.toPx() }
-
-    val targetGeometry = if (day.hasReadings) {
-        WeekRangeChartMath.computeCapsuleGeometry(
-            systolic = day.averageSystolic!!,
-            diastolic = day.averageDiastolic!!,
-            axis = axis,
-            plotTopPx = plotTopPx,
-            plotHeightPx = plotHeightPx,
-            minCapsuleHeightPx = minCapsuleHeightPx
-        )
-    } else {
-        null
-    }
-
-    val topPx = if (targetGeometry != null) {
-        appMotionFloat(
-            targetValue = targetGeometry.topPx,
-            reducedMotion = reducedMotion,
-            spec = AppMotion.springGentle(reducedMotion = false),
-            label = "week_capsule_top"
-        )
-    } else {
-        plotTopPx + plotHeightPx / 2f
-    }
-    val bottomPx = if (targetGeometry != null) {
-        appMotionFloat(
-            targetValue = targetGeometry.bottomPx,
-            reducedMotion = reducedMotion,
-            spec = AppMotion.springGentle(reducedMotion = false),
-            label = "week_capsule_bottom"
-        )
-    } else {
-        plotTopPx + plotHeightPx / 2f
-    }
-
-    val semanticsLabel = buildString {
-        append("周")
-        append(weekdayLabel(day.date))
-        if (isToday) append("，今天")
-        if (day.hasReadings) {
-            val gradeLabel = CategoryPresentation.label(day.categoryName())
-            append("，平均高压 ")
-            append(day.averageSystolic)
-            append("，低压 ")
-            append(day.averageDiastolic)
-            append("，")
-            append(gradeLabel)
-            if (day.containsHighRiskReading) append("，含高风险读数")
-        } else if (isFuture) {
-            append("，未到日期")
-        } else {
-            append("，未测量")
+    val semanticsLabel = remember(day, isToday, isFuture) {
+        buildString {
+            append("周")
+            append(weekdayLabel(day.date))
+            if (isToday) append("，今天")
+            if (day.hasReadings) {
+                val gradeLabel = CategoryPresentation.label(day.categoryName())
+                append("，平均高压 ")
+                append(day.averageSystolic)
+                append("，低压 ")
+                append(day.averageDiastolic)
+                append("，")
+                append(gradeLabel)
+                if (day.containsHighRiskReading) append("，含高风险读数")
+            } else if (isFuture) {
+                append("，未到日期")
+            } else {
+                append("，未测量")
+            }
         }
     }
 
@@ -729,120 +835,11 @@ private fun WeekRangeDayColumn(
             .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Canvas(
+        Spacer(
             Modifier
                 .fillMaxWidth()
                 .height(plotTotalHeight)
-        ) {
-            val centerX = size.width / 2f
-            if (day.hasReadings && look != null) {
-                val topY = topPx
-                val bottomY = bottomPx
-                val capsuleWidth = (if (isSelected) 14.dp else 12.dp).toPx().coerceAtMost(size.width * 0.52f)
-                val capRadius = capsuleWidth / 2f
-                val endpointRadius = (if (isSelected) 4.4.dp else 3.8.dp).toPx().coerceAtMost(capRadius - 1.dp.toPx())
-                val bodyTop = (topY - capRadius).coerceAtLeast(0f)
-                val bodyBottom = (bottomY + capRadius).coerceAtMost(size.height)
-                val bodyHeight = (bodyBottom - bodyTop).coerceAtLeast(capsuleWidth)
-
-                // 胶囊区间体：连接低压与高压
-                drawRoundRect(
-                    color = look.mid.copy(alpha = if (isSelected) 0.45f else 0.28f),
-                    topLeft = Offset(centerX - capRadius, bodyTop),
-                    size = Size(capsuleWidth, bodyHeight),
-                    cornerRadius = CornerRadius(capRadius, capRadius)
-                )
-                if (day.containsHighRiskReading) {
-                    drawRoundRect(
-                        color = colors.error,
-                        topLeft = Offset(centerX - capRadius, bodyTop),
-                        size = Size(capsuleWidth, bodyHeight),
-                        cornerRadius = CornerRadius(capRadius, capRadius),
-                        style = Stroke(width = 1.4.dp.toPx())
-                    )
-                }
-
-                // 顶端实心圆点：高压（收缩压）
-                val systolicDotColor = if (day.containsHighRiskReading) colors.error else look.ink
-                drawCircle(
-                    color = systolicDotColor,
-                    radius = endpointRadius,
-                    center = Offset(centerX, topY)
-                )
-
-                // 底端空心圆环：低压（舒张压）
-                drawCircle(
-                    color = colors.surface,
-                    radius = endpointRadius,
-                    center = Offset(centerX, bottomY)
-                )
-                drawCircle(
-                    color = look.ink,
-                    radius = endpointRadius,
-                    center = Offset(centerX, bottomY),
-                    style = Stroke(width = 2.dp.toPx())
-                )
-
-                // 上下数值直接标注（大字宽度不足时由外层自动关闭，由上方读数条承接）
-                if (showInlineNumbers) {
-                    val sysColor = when {
-                        day.containsHighRiskReading -> colors.error
-                        isSelected -> look.ink
-                        else -> colors.onSurface
-                    }
-                    val diaColor = if (isSelected) look.ink else colors.onSurfaceVariant
-                    val textGapPx = 3.dp.toPx()
-
-                    val sysLayout = textMeasurer.measure(
-                        text = day.averageSystolic.toString(),
-                        style = valueLabelStyle.copy(
-                            color = sysColor,
-                            fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Bold
-                        ),
-                        softWrap = false,
-                        maxLines = 1
-                    )
-                    val sysTextY = (bodyTop - textGapPx - sysLayout.size.height).coerceAtLeast(0f)
-                    drawText(
-                        textLayoutResult = sysLayout,
-                        topLeft = Offset(
-                            x = (centerX - sysLayout.size.width / 2f).coerceIn(0f, (size.width - sysLayout.size.width).coerceAtLeast(0f)),
-                            y = sysTextY
-                        )
-                    )
-
-                    val diaLayout = textMeasurer.measure(
-                        text = day.averageDiastolic.toString(),
-                        style = valueLabelStyle.copy(
-                            color = diaColor,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold
-                        ),
-                        softWrap = false,
-                        maxLines = 1
-                    )
-                    val diaTextY = (bodyBottom + textGapPx)
-                        .coerceAtMost((size.height - diaLayout.size.height).coerceAtLeast(0f))
-                    drawText(
-                        textLayoutResult = diaLayout,
-                        topLeft = Offset(
-                            x = (centerX - diaLayout.size.width / 2f).coerceIn(0f, (size.width - diaLayout.size.width).coerceAtLeast(0f)),
-                            y = diaTextY
-                        )
-                    )
-                }
-            } else {
-                // 未测/未来日：柔和居中短横占位
-                val dashWidth = 10.dp.toPx().coerceAtMost(size.width * 0.4f)
-                val dashHeight = 3.dp.toPx()
-                val midY = plotTopPx + plotHeightPx * 0.55f
-                drawRoundRect(
-                    color = colors.outlineVariant.copy(alpha = if (isFuture) 0.45f else 0.8f),
-                    topLeft = Offset(centerX - dashWidth / 2f, midY - dashHeight / 2f),
-                    size = Size(dashWidth, dashHeight),
-                    cornerRadius = CornerRadius(dashHeight / 2f, dashHeight / 2f)
-                )
-            }
-        }
+        )
 
         Spacer(Modifier.height(4.dp))
 
@@ -911,6 +908,10 @@ private fun WeekRangeLegend(
     normalDiastolicCut: Int
 ) {
     val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val legendDashEffect = remember(density) {
+        with(density) { PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx()), 0f) }
+    }
     FlowRow(
         modifier = Modifier
             .fillMaxWidth()
@@ -959,10 +960,7 @@ private fun WeekRangeLegend(
                     start = Offset(0f, centerY),
                     end = Offset(size.width, centerY),
                     strokeWidth = 1.6.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(
-                        floatArrayOf(4.dp.toPx(), 3.dp.toPx()),
-                        0f
-                    )
+                    pathEffect = legendDashEffect
                 )
             }
             Text(

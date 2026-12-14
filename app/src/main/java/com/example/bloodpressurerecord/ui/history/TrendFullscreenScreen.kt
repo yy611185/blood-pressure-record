@@ -86,7 +86,11 @@ internal fun TrendFullscreenScreen(
     BackHandler {
         if (uiState.dayDetails != null) viewModel.dismissDayDetails() else viewModel.setFullscreen(false)
     }
-    val selected = uiState.series.points.firstOrNull { it.id == uiState.selectedPointId }
+    val chartIndex = uiState.chartIndex
+    val selected = remember(chartIndex, uiState.selectedPointId) {
+        val idx = chartIndex.indexOfId(uiState.selectedPointId)
+        if (idx >= 0) chartIndex.points[idx] else null
+    }
     val displayed = selected ?: uiState.series.points.lastOrNull()
     val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(
@@ -126,6 +130,7 @@ internal fun TrendFullscreenScreen(
                             showHint = false,
                             showTimeLabels = uiState.showTimeLabels,
                             denseYAxis = true,
+                            precomputedIndex = chartIndex,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(pressureHeight)
@@ -140,6 +145,7 @@ internal fun TrendFullscreenScreen(
                                 controller = viewModel.chartController,
                                 chartHeight = (pulseHeight - 1.dp).coerceAtLeast(0.dp),
                                 showTimeLabels = uiState.showTimeLabels,
+                                precomputedIndex = chartIndex,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height((pulseHeight - 1.dp).coerceAtLeast(0.dp))
@@ -187,7 +193,9 @@ internal fun TrendFullscreenScreen(
 @Composable
 private fun TrendFullscreenToolbar(uiState: TrendUiState, viewModel: TrendViewModel, displayed: TrendPoint?) {
     val points = uiState.series.points
-    val index = points.indexOfFirst { it.id == displayed?.id }
+    val index = remember(uiState.chartIndex, displayed?.id) {
+        uiState.chartIndex.indexOfId(displayed?.id)
+    }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val readoutWidth = minOf(maxWidth * 0.42f, 340.dp * LocalDensity.current.fontScale)
         Row(

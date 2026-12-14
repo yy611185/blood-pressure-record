@@ -1,5 +1,7 @@
 package com.example.bloodpressurerecord.ui.settings
 
+import androidx.compose.runtime.Immutable
+import com.example.bloodpressurerecord.domain.calculator.BloodPressureRules
 import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -30,6 +32,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +43,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -50,6 +54,7 @@ enum class SettingsDataAction {
     CLEAR
 }
 
+@Immutable
 data class SettingsUiState(
     val isLargeTextEnabled: Boolean = true,
     val highRiskAlertEnabled: Boolean = true,
@@ -149,7 +154,7 @@ class SettingsViewModel(
     private var releaseBackupLocation: (() -> Unit)? = null
 
     fun defaultBackupBaseName(): String {
-        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmm"))
+        val stamp = LocalDateTime.now().format(BackupFileStampFormatter)
         return "家庭血压记录备份_$stamp"
     }
 
@@ -515,32 +520,34 @@ class SettingsViewModel(
         }
         val medRepo = medicationRepository ?: return
         viewModelScope.launch {
-            medRepo.addMedication(name, dosage, times)
-                .onSuccess {
-                    runCatching { repository.refreshReminders() }
-                        .onSuccess {
-                            _uiState.update { it.copy(message = "已添加「${name.trim()}」。", messageIsError = false) }
-                        }
-                        .onFailure { throwable ->
-                            if (throwable is CancellationException) throw throwable
-                            _uiState.update {
-                                it.copy(
-                                    message = "药品已保存，但提醒同步失败：" +
-                                        (throwable.message ?: "请稍后在提醒设置中重试"),
-                                    messageIsError = true
-                                )
+            withContext(NonCancellable) {
+                medRepo.addMedication(name, dosage, times)
+                    .onSuccess {
+                        runCatching { repository.refreshReminders() }
+                            .onSuccess {
+                                _uiState.update { it.copy(message = "已添加「${name.trim()}」。", messageIsError = false) }
                             }
-                        }
-                }
-                .onFailure { throwable ->
-                    if (throwable is CancellationException) throw throwable
-                    _uiState.update {
-                        it.copy(
-                            message = "添加失败：${throwable.message ?: "请稍后重试"}",
-                            messageIsError = true
-                        )
+                            .onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
+                                _uiState.update {
+                                    it.copy(
+                                        message = "药品已保存，但提醒同步失败：" +
+                                            (throwable.message ?: "请稍后在提醒设置中重试"),
+                                        messageIsError = true
+                                    )
+                                }
+                            }
                     }
-                }
+                    .onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
+                        _uiState.update {
+                            it.copy(
+                                message = "添加失败：${throwable.message ?: "请稍后重试"}",
+                                messageIsError = true
+                            )
+                        }
+                    }
+            }
         }
     }
 
@@ -555,71 +562,75 @@ class SettingsViewModel(
         }
         val medRepo = medicationRepository ?: return
         viewModelScope.launch {
-            medRepo.updateMedication(id, name, dosage, enabled = true, times = times)
-                .onSuccess {
-                    runCatching { repository.refreshReminders() }
-                        .onSuccess {
-                            _uiState.update { it.copy(message = "「${name.trim()}」已更新。", messageIsError = false) }
-                        }
-                        .onFailure { throwable ->
-                            if (throwable is CancellationException) throw throwable
-                            _uiState.update {
-                                it.copy(
-                                    message = "药品已更新，但提醒同步失败：" +
-                                        (throwable.message ?: "请稍后在提醒设置中重试"),
-                                    messageIsError = true
-                                )
+            withContext(NonCancellable) {
+                medRepo.updateMedication(id, name, dosage, enabled = true, times = times)
+                    .onSuccess {
+                        runCatching { repository.refreshReminders() }
+                            .onSuccess {
+                                _uiState.update { it.copy(message = "「${name.trim()}」已更新。", messageIsError = false) }
                             }
-                        }
-                }
-                .onFailure { throwable ->
-                    if (throwable is CancellationException) throw throwable
-                    _uiState.update {
-                        it.copy(
-                            message = "保存失败：${throwable.message ?: "请稍后重试"}",
-                            messageIsError = true
-                        )
+                            .onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
+                                _uiState.update {
+                                    it.copy(
+                                        message = "药品已更新，但提醒同步失败：" +
+                                            (throwable.message ?: "请稍后在提醒设置中重试"),
+                                        messageIsError = true
+                                    )
+                                }
+                            }
                     }
-                }
+                    .onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
+                        _uiState.update {
+                            it.copy(
+                                message = "保存失败：${throwable.message ?: "请稍后重试"}",
+                                messageIsError = true
+                            )
+                        }
+                    }
+            }
         }
     }
 
     fun deleteMedication(id: Long) {
         val medRepo = medicationRepository ?: return
         viewModelScope.launch {
-            val result = deletionUndoManager?.deleteMedication { medRepo.deleteMedicationWithSnapshot(id) }
-                ?: medRepo.deleteMedicationWithSnapshot(id)
-            result
-                .onSuccess { snapshot ->
-                    runCatching { repository.refreshReminders() }
-                        .onSuccess {
-                            _uiState.update {
-                                it.copy(
-                                    message = "已删除「${snapshot.medication.name}」。",
-                                    messageIsError = false
-                                )
+            withContext(NonCancellable) {
+                val result = deletionUndoManager?.deleteMedication { medRepo.deleteMedicationWithSnapshot(id) }
+                    ?: medRepo.deleteMedicationWithSnapshot(id)
+                result
+                    .onSuccess { snapshot ->
+                        runCatching { repository.refreshReminders() }
+                            .onSuccess {
+                                _uiState.update {
+                                    it.copy(
+                                        message = "已删除「${snapshot.medication.name}」。",
+                                        messageIsError = false
+                                    )
+                                }
                             }
-                        }
-                        .onFailure { throwable ->
-                            if (throwable is CancellationException) throw throwable
-                            _uiState.update {
-                                it.copy(
-                                    message = "药品已删除，但提醒同步失败：" +
-                                        (throwable.message ?: "请稍后在提醒设置中重试"),
-                                    messageIsError = true
-                                )
+                            .onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
+                                _uiState.update {
+                                    it.copy(
+                                        message = "药品已删除，但提醒同步失败：" +
+                                            (throwable.message ?: "请稍后在提醒设置中重试"),
+                                        messageIsError = true
+                                    )
+                                }
                             }
-                        }
-                }
-                .onFailure { throwable ->
-                    if (throwable is CancellationException) throw throwable
-                    _uiState.update {
-                        it.copy(
-                            message = "删除失败：${throwable.message ?: "请稍后重试"}",
-                            messageIsError = true
-                        )
                     }
-                }
+                    .onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
+                        _uiState.update {
+                            it.copy(
+                                message = "删除失败：${throwable.message ?: "请稍后重试"}",
+                                messageIsError = true
+                            )
+                        }
+                    }
+            }
         }
     }
 
@@ -816,6 +827,26 @@ class SettingsViewModel(
                 )
             }
             return
+        }
+
+        val targetsChanged = targetSys != latestSavedProfile.targetSystolic ||
+            targetDia != latestSavedProfile.targetDiastolic
+        if (targetsChanged && targetSys != null && targetDia != null) {
+            val systolicFloor = BloodPressureRules.MIN_TARGET_SYSTOLIC_READING
+            val diastolicFloor = BloodPressureRules.MIN_TARGET_DIASTOLIC_READING
+            val systolicError = if (targetSys <= systolicFloor) "参与达标统计的高压目标须大于 $systolicFloor。" else null
+            val diastolicError = if (targetDia <= diastolicFloor) "参与达标统计的低压目标须大于 $diastolicFloor。" else null
+            if (systolicError != null || diastolicError != null) {
+                _uiState.update {
+                    it.copy(
+                        targetSystolicError = systolicError,
+                        targetDiastolicError = diastolicError,
+                        message = "请检查个人达标值。",
+                        messageIsError = true
+                    )
+                }
+                return
+            }
         }
 
         val savedProfile = UserProfile(
@@ -1015,6 +1046,7 @@ class SettingsViewModel(
                         plan.volumes.size == 1
                 )
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 discardExportPlan()
                 _uiState.update { it.copy(message = error.message ?: "备份准备失败", messageIsError = true) }
             }
@@ -1102,6 +1134,7 @@ class SettingsViewModel(
                         showCurrentExportVolume(autoLaunchPlainSingle = false)
                     }
                 }.onFailure { error ->
+                    if (error is CancellationException) throw error
                     if (plan.volumes.size == 1 && pendingExportPassphrase == null) {
                         _uiState.update {
                             it.copy(
@@ -1210,6 +1243,7 @@ class SettingsViewModel(
                     }
                 }
                 .onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
                     when (throwable) {
                         is BackupPassphraseRequiredException -> {
                             pendingImportUri = uri
@@ -1234,6 +1268,7 @@ class SettingsViewModel(
                             }
                         }
                         else -> {
+                            resetImportPassphraseState()
                             _uiState.update {
                                 it.copy(
                                     message = "导入失败：${throwable.message ?: "文件格式不受支持"}",
@@ -1383,6 +1418,11 @@ class SettingsViewModel(
     }
 
     private fun isTimeTextValid(value: String): Boolean {
-        return Regex("^(?:[01]\\d|2[0-3]):[0-5]\\d$").matches(value)
+        return TimeTextRegex.matches(value)
+    }
+
+    companion object {
+        private val BackupFileStampFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmm")
+        private val TimeTextRegex = Regex("^(?:[01]\\d|2[0-3]):[0-5]\\d$")
     }
 }

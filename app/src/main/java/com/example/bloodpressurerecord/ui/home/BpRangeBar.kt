@@ -1,27 +1,24 @@
 package com.example.bloodpressurerecord.ui.home
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -29,7 +26,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.bloodpressurerecord.R
 import com.example.bloodpressurerecord.domain.model.BpZone
@@ -42,7 +38,6 @@ import com.example.bloodpressurerecord.ui.theme.AppSpacing
 import com.example.bloodpressurerecord.ui.theme.BloodPressureRecordTheme
 import com.example.bloodpressurerecord.ui.theme.BpRangeDimensions
 import com.example.bloodpressurerecord.ui.theme.LocalBpRangeColors
-import kotlin.math.roundToInt
 
 /** 只渲染已计算的位置。四段是等宽示意区间，并非线性 mmHg 刻度。 */
 @Composable
@@ -87,27 +82,33 @@ fun BpRangeBar(
                         .background(if (ready == null) palette.empty else palette.segment(zone)))
                 }
             }
-            BoxWithConstraints(Modifier.fillMaxWidth().height(BpRangeDimensions.markerRowHeight)) {
-                if (ready != null) {
-                    val density = LocalDensity.current
-                    val widthPx = with(density) { maxWidth.toPx() }
-                    val markerWidthPx = with(density) { BpRangeDimensions.markerWidth.toPx() }
-                    Canvas(Modifier.padding(top = AppSpacing.xSmall).offset {
-                        IntOffset(
-                            (widthPx * percent / 100f - markerWidthPx / 2f).roundToInt()
-                                .coerceIn(0, (widthPx - markerWidthPx).roundToInt().coerceAtLeast(0)),
-                            0
-                        )
-                    }.size(BpRangeDimensions.markerWidth, BpRangeDimensions.markerHeight)) {
-                        drawPath(Path().apply {
-                            moveTo(size.width / 2f, 0f)
-                            lineTo(size.width, size.height)
-                            lineTo(0f, size.height)
+            // Single drawWithCache replaces BoxWithConstraints (SubcomposeLayout) + per-draw Path allocation.
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(BpRangeDimensions.markerRowHeight)
+                    .drawWithCache {
+                        val markerWidthPx = BpRangeDimensions.markerWidth.toPx()
+                        val markerHeightPx = BpRangeDimensions.markerHeight.toPx()
+                        val topOffsetPx = AppSpacing.xSmall.toPx()
+                        val trianglePath = Path().apply {
+                            moveTo(markerWidthPx / 2f, 0f)
+                            lineTo(markerWidthPx, markerHeightPx)
+                            lineTo(0f, markerHeightPx)
                             close()
-                        }, markerColor)
+                        }
+                        onDrawBehind {
+                            if (ready != null) {
+                                val maxX = (size.width - markerWidthPx).coerceAtLeast(0f)
+                                val leftX = (size.width * percent / 100f - markerWidthPx / 2f)
+                                    .coerceIn(0f, maxX)
+                                translate(left = leftX, top = topOffsetPx) {
+                                    drawPath(trianglePath, markerColor)
+                                }
+                            }
+                        }
                     }
-                }
-            }
+            )
             Row(Modifier.fillMaxWidth()) {
                 BpZone.entries.forEach { zone ->
                     val isActive = ready?.position?.zone == zone
